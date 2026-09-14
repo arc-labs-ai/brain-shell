@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::num::ParseIntError;
 use std::str::FromStr;
 
-use brain_db_sdk::wire::types::{EdgeKindWire, ForgetMode, MemoryKindWire, PlanStrategy};
+use brain_db_sdk::wire::types::{
+    EdgeKindWire, ForgetMode, MemoryKindWire, PlanStrategy, RecallScopeWire,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -631,6 +633,25 @@ impl KindArg {
     }
 }
 
+/// `RecallScopeWire` clap shim. Selects how wide a RECALL reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScopeArg {
+    /// The caller's own space (default).
+    Space,
+    /// Every space in the caller's namespace (cross-shard fan-out + merge).
+    Namespace,
+}
+
+impl ScopeArg {
+    #[must_use]
+    pub fn into_wire(self) -> RecallScopeWire {
+        match self {
+            ScopeArg::Space => RecallScopeWire::Space,
+            ScopeArg::Namespace => RecallScopeWire::Namespace,
+        }
+    }
+}
+
 /// `EdgeKindWire` clap shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EdgeKindArg {
@@ -747,6 +768,10 @@ pub struct EncodeArgs {
 pub struct RecallArgs {
     /// Cue text.
     pub query: String,
+    /// Read scope: `space` (default, the caller's own space) or `namespace`
+    /// (every space in the caller's namespace, fanned out across shards).
+    #[arg(long = "scope", value_enum, default_value_t = ScopeArg::Space)]
+    pub scope: ScopeArg,
     /// Cap on the number of memories returned.
     #[arg(long = "max-results", default_value_t = 10u32)]
     pub max_results: u32,

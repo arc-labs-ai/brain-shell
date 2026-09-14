@@ -57,6 +57,7 @@ pub async fn run(
     let request = RecallRequest {
         act_as: None,
         trace: false,
+        scope: args.scope.into_wire(),
         cue_text: args.query,
         // Empty subject: the server resolves subject + relation from the cue.
         subject_name: String::new(),
