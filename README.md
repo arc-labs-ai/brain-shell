@@ -70,24 +70,28 @@ brain recall "x" --output json        # or: ndjson, yaml, jsonpath='$[0].text'
 
 Color and hyperlinks auto-detect the terminal and honor `NO_COLOR` / `CLICOLOR`.
 
-## Agent identity
+## Identity & tenancy
 
-A connection acts as an agent; memories are isolated per agent. Identity
-resolves by precedence: `--agent-id` / `--agent <name>` flags → `BRAIN_AGENT*`
-env → the active agent in the config → a freshly-minted one (persisted on first
-run). Manage named agents with `brain agent …` (or `\agent` in the REPL).
+A connection's identity comes from its credential (an API token). The token
+resolves a `(namespace, space)` — Brain's tenancy model is namespace → space →
+session, and memories are isolated per space. Credentials are managed as named
+**profiles** in the config (`\profile`); the resolved identity is surfaced with
+`\whoami` and `\namespace`, and the active session id with `\session`.
 
 ## Interactive REPL
 
 `brain` with no subcommand opens the REPL: line editing, persistent history, and
-completion. Meta-commands are `\`-prefixed: `\help [verb]`, `\agent`, `\config`,
-`\set` / `\unset`, `\info`, `\caps`, `\timing`, `\connect`, `\quit`.
+completion. Meta-commands are `\`-prefixed: `\help [verb]`, `\profile`,
+`\whoami`, `\namespace`, `\session`, `\config`, `\set` / `\unset`, `\info`,
+`\caps`, `\timing`, `\connect`, `\quit`.
 
 ## Status
 
-All of the backup shell's verbs are wired end-to-end over both surfaces.
-Not yet available: `mention` (no wire op exists server-side). `encode --wait`
-parses but is a no-op pending event-stream integration.
+The v1 verbs are wired end-to-end. Not yet available: `mention` (no wire op
+exists server-side). The shell is read-only over the typed graph (entity /
+statement / relation reads + schema); typed-graph writes, schema drop/replace,
+space/session CRUD, and paginated statement-history are SDK ops not yet
+surfaced as commands.
 
 ## License
 

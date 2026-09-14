@@ -277,6 +277,10 @@ fn help_recall() -> HelpVerb {
                 "--txn HEX",
                 "read inside an open transaction; auto in REPL",
             ),
+            row(
+                "--scope S",
+                "space (default, the caller's own space) | namespace (fan out across every space in the namespace and merge)",
+            ),
         ],
         sources: vec![],
         description: vec![
