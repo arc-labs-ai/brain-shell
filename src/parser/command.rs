@@ -830,7 +830,7 @@ pub struct PlanArgs {
     #[arg(long, default_value_t = 5_000u32)]
     pub max_wall_time_ms: u32,
     /// Max branches the search may explore before giving up.
-    #[arg(long, default_value_t = 256u32)]
+    #[arg(long, default_value_t = 32u32)]
     pub max_branches: u32,
     /// Search strategy. `auto` lets the planner choose.
     #[arg(long, value_enum)]

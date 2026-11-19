@@ -28,13 +28,20 @@ const BODY_INDENT: &str = "  ";
 /// `0` means "client-side / no wire code" (e.g. connect refused,
 /// pool closed) — the renderer hides the code row in that case.
 /// `message` is the server's (or SDK's) human string.
-/// `details` is an optional pretty-printable JSON sidecar for things
-/// like validation field paths or contention IDs; `retry_after_ms`
-/// surfaces when the server suggests a backoff.
+///
+/// `field` / `expected` / `actual` mirror the wire's `ErrorDetails`. They
+/// matter most for `InvalidArgument` (0x0040), which absorbed nine
+/// previously-dedicated validation codes: without `field`, an empty text,
+/// an oversize text, a bad memory kind and a wrong-dimension vector all
+/// render as the same unhelpful "invalid argument".
+///
+/// `retry_after_ms` surfaces when the server suggests a backoff.
 pub struct RenderableError {
     pub code: u16,
     pub message: String,
-    pub details: Option<Value>,
+    pub field: Option<String>,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
     pub retry_after_ms: Option<u32>,
 }
 
@@ -45,7 +52,9 @@ impl RenderableError {
         Self {
             code,
             message: message.into(),
-            details: None,
+            field: None,
+            expected: None,
+            actual: None,
             retry_after_ms: None,
         }
     }
@@ -56,7 +65,9 @@ impl RenderableError {
         Self {
             code: 0,
             message: message.into(),
-            details: None,
+            field: None,
+            expected: None,
+            actual: None,
             retry_after_ms: None,
         }
     }
@@ -80,8 +91,11 @@ impl Render for RenderableError {
             "name": info.name,
             "category": info.category,
             "retryable": info.retryable,
+            "hint": info.hint,
             "message": self.message,
-            "details": self.details,
+            "field": self.field,
+            "expected": self.expected,
+            "actual": self.actual,
             "retry_after_ms": self.retry_after_ms,
         })
     }
@@ -148,22 +162,22 @@ fn render_human(e: &RenderableError, ctx: &RenderCtx, w: &mut dyn Write) -> io::
         }
     }
 
-    // ── Body: details (optional, pretty-printed JSON) ────────────
-    if let Some(details) = &e.details {
-        // Pretty-print so nested validation surfaces read naturally;
-        // each line lands at the value column for alignment.
-        let rendered =
-            serde_json::to_string_pretty(details).unwrap_or_else(|_| details.to_string());
-        let mut iter = rendered.lines();
-        if let Some(first) = iter.next() {
-            let painted = theme.paint(Token::Value, first, policy);
-            write_row(w, ctx, "details", &painted)?;
-            let continuation_indent = " ".repeat(BODY_INDENT.len() + LABEL_COL_WIDTH + 2);
-            for cont in iter {
-                let painted = theme.paint(Token::Value, cont, policy);
-                writeln!(w, "{continuation_indent}{painted}")?;
-            }
-        }
+    // ── Body: structured details ─────────────────────────────────
+    // `field` is the single most useful thing on a validation refusal
+    // now that `InvalidArgument` covers nine former codes — it is the
+    // only thing that says *which* argument the server rejected. Give
+    // it its own accented row rather than burying it in JSON.
+    if let Some(field) = &e.field {
+        let painted = theme.paint(Token::Accent, field, policy);
+        write_row(w, ctx, "field", &painted)?;
+    }
+    if let Some(expected) = &e.expected {
+        let painted = theme.paint(Token::Value, expected, policy);
+        write_row(w, ctx, "expected", &painted)?;
+    }
+    if let Some(actual) = &e.actual {
+        let painted = theme.paint(Token::Value, actual, policy);
+        write_row(w, ctx, "actual", &painted)?;
     }
 
     // ── Body: retry verdict ─────────────────────────────────────
@@ -187,6 +201,24 @@ fn render_human(e: &RenderableError, ctx: &RenderCtx, w: &mut dyn Write) -> io::
     };
     let painted = theme.paint(retry_glyph_token, &retry_text, policy);
     write_row(w, ctx, "retry", &painted)?;
+
+    // ── Body: operator hint ─────────────────────────────────────
+    // Some refusals are actionable in a way the server's own message
+    // doesn't spell out (register a credential; restart the process).
+    // Wrap it like the message so it stays inside the card.
+    if let Some(hint) = info.hint {
+        let wrapped = wrap_to_width(hint, body_budget);
+        let mut lines = wrapped.into_iter();
+        if let Some(first) = lines.next() {
+            let painted = theme.paint(Token::Warn, &first, policy);
+            write_row(w, ctx, "hint", &painted)?;
+            let continuation_indent = " ".repeat(BODY_INDENT.len() + LABEL_COL_WIDTH + 2);
+            for cont in lines {
+                let painted = theme.paint(Token::Warn, &cont, policy);
+                writeln!(w, "{continuation_indent}{painted}")?;
+            }
+        }
+    }
 
     // ── Bottom rule ──────────────────────────────────────────────
     writeln!(w, "{rule}")?;
@@ -229,11 +261,39 @@ struct CodeInfo {
     name: &'static str,
     category: &'static str,
     retryable: bool,
+    /// One line of operator guidance for codes where the server's message
+    /// alone does not say what to *do*. `None` for the majority.
+    hint: Option<&'static str>,
+}
+
+/// Operator guidance per wire code. Separate from [`code_info`] so the
+/// big lookup stays a flat name/category/retryable table.
+fn code_hint(code: u16) -> Option<&'static str> {
+    match code {
+        // BYOK is mandatory per namespace: no credential, no extraction,
+        // so the very first write into a fresh namespace fails here.
+        0x0066 => Some(
+            "this namespace has no LLM credential, and extraction + HyPE cannot run without one. \
+             Register one with LLM_CREDENTIAL_PUT for this namespace, then resend the write.",
+        ),
+        // `brain` is reserved for the system's own vocabulary.
+        0x0030 => Some(
+            "if you were writing into the `brain` namespace: that name is reserved for the \
+             system's own schema — user data requires a real namespace.",
+        ),
+        // The one code where retrying is actively harmful.
+        0x00A0 => Some(
+            "the shard's write-ahead log has latched. Retrying will not clear it — \
+             restart the brain server process, then resend.",
+        ),
+        0x0040 => Some("see the `field` row above for the argument the server rejected."),
+        _ => None,
+    }
 }
 
 /// Map a wire error code to its short name, broad
 /// category, and the default retry verdict. Unknown codes get a
-/// generic `("Unknown", "Internal", true)` triple — clients still
+/// generic `("Unknown", "Internal", false)` triple — clients still
 /// see the raw number in the card so support diagnostics work.
 fn code_info(code: u16) -> CodeInfo {
     let (name, category, retryable) = match code {
@@ -246,9 +306,7 @@ fn code_info(code: u16) -> CodeInfo {
         0x0006 => ("BadFrame", "Protocol", false),
         0x0007 => ("OversizePayload", "Protocol", false),
         0x0008 => ("ReservedFieldNonZero", "Protocol", false),
-        0x0009 => ("BadFlagCombination", "Protocol", false),
         0x000A => ("MalformedRkyv", "Protocol", false),
-        0x000B => ("MalformedVector", "Protocol", false),
         // Connection / handshake
         0x0020 => ("VersionNotSupported", "Authentication", false),
         0x0021 => ("NoSuchAuthMethod", "Authentication", false),
@@ -261,17 +319,14 @@ fn code_info(code: u16) -> CodeInfo {
         0x0031 => ("AdminPermissionRequired", "Authorization", false),
         0x0032 => ("WrongShard", "Authorization", false),
         // Validation
+        // `InvalidArgument` is now the single code for every field-level
+        // rejection the server used to spell with its own discriminant
+        // (empty/oversize text, a client-supplied memory kind, a malformed
+        // vector, a mismatched model fingerprint, an out-of-range budget).
+        // The offending field arrives in `details.field` — the card's
+        // `field` row is what makes this code readable.
         0x0040 => ("InvalidArgument", "Validation", false),
-        0x0041 => ("MissingRequiredField", "Validation", false),
-        0x0042 => ("TextTooLarge", "Validation", false),
-        0x0043 => ("TextEmpty", "Validation", false),
         0x0044 => ("BadSessionId", "Validation", false),
-        0x0045 => ("BadMemoryKind", "Validation", false),
-        0x0046 => ("BadEdgeKind", "Validation", false),
-        0x0047 => ("BadStrategyHint", "Validation", false),
-        0x0048 => ("TopKOutOfRange", "Validation", false),
-        0x0049 => ("BudgetTooLarge", "Validation", false),
-        0x004A => ("BadModelFingerprint", "Validation", false),
         0x004B => ("PredicateNotInSchema", "Validation", false),
         0x004C => ("RelationTypeNotInSchema", "Validation", false),
         // Not found
@@ -287,13 +342,13 @@ fn code_info(code: u16) -> CodeInfo {
         0x0063 => ("StreamIdInUse", "Conflict", false),
         0x0064 => ("SubscriptionLsnTooOld", "Conflict", false),
         0x0065 => ("CardinalityViolation", "Conflict", false),
+        0x0066 => ("LlmCredentialMissing", "Conflict", false),
         // Resource exhausted — retryable after backoff
         0x0070 => ("OutOfSlots", "ResourceExhausted", true),
         0x0071 => ("OutOfDisk", "ResourceExhausted", true),
         0x0072 => ("OutOfMemory", "ResourceExhausted", true),
         0x0073 => ("RateLimited", "ResourceExhausted", true),
         0x0074 => ("StreamLimitExceeded", "ResourceExhausted", true),
-        0x0075 => ("ConnectionLimitExceeded", "ResourceExhausted", true),
         0x0076 => ("TransactionLimitExceeded", "ResourceExhausted", true),
         // Internal — retry once
         0x0080 => ("Internal", "Internal", true),
@@ -306,14 +361,25 @@ fn code_info(code: u16) -> CodeInfo {
         0x0091 => ("Overloaded", "Unavailable", true),
         0x0092 => ("Restarting", "Unavailable", true),
         0x0093 => ("Maintenance", "Unavailable", true),
+        0x0095 => ("LlmCredentialUnavailable", "Unavailable", true),
+        // Operator intervention — the process is wedged in a way no amount
+        // of client retrying can clear. Deliberately NOT retryable: the
+        // shard's write-ahead log has latched and only restarting the
+        // server process releases it.
+        0x00A0 => ("ShardStorageFaulted", "OperatorIntervention", false),
         // Client-side / unknown
         0 => ("ClientError", "Client", false),
-        _ => ("Unknown", "Internal", true),
+        // A code this build has never heard of. We deliberately do NOT
+        // claim it is retryable: advising a retry on an unknown failure is
+        // how a script ends up in a hot loop against a wedged server. The
+        // card prints the raw number so support can look it up.
+        _ => ("Unknown", "Internal", false),
     };
     CodeInfo {
         name,
         category,
         retryable,
+        hint: code_hint(code),
     }
 }
 
@@ -462,5 +528,110 @@ mod tests {
         assert_eq!(v["category"], "Conflict");
         assert_eq!(v["retryable"], false);
         assert_eq!(v["message"], "boom");
+    }
+
+    #[test]
+    fn shard_storage_faulted_is_not_retryable_and_says_restart() {
+        // 0x00A0 is the one code where a retry loop is actively harmful:
+        // the WAL has latched and only a process restart clears it. Before
+        // this code existed it fell through to the unknown arm and the card
+        // told the operator to back off and retry — forever.
+        let e = RenderableError::from_server(0x00A0, "shard storage faulted");
+        let s = render(&e);
+        assert!(s.contains("✗ OPERATORINTERVENTION"), "badge: {s}");
+        assert!(s.contains("ShardStorageFaulted"), "name: {s}");
+        assert!(
+            s.contains("no — fix the input and resend"),
+            "must not advise a retry: {s}"
+        );
+        assert!(s.contains("restart the brain server process"), "hint: {s}");
+    }
+
+    #[test]
+    fn missing_llm_credential_explains_byok() {
+        // BYOK is mandatory per namespace, so this is the first thing a new
+        // user hits. The server's message alone doesn't say what to run.
+        let e = RenderableError::from_server(0x0066, "no llm credential for namespace");
+        let s = render(&e);
+        assert!(s.contains("✗ CONFLICT"), "badge: {s}");
+        assert!(s.contains("LlmCredentialMissing"), "name: {s}");
+        assert!(s.contains("LLM_CREDENTIAL_PUT"), "hint names the verb: {s}");
+    }
+
+    #[test]
+    fn permission_denied_mentions_the_reserved_namespace() {
+        let e = RenderableError::from_server(0x0030, "user data requires a real namespace");
+        let s = render(&e);
+        assert!(s.contains("PermissionDenied"), "name: {s}");
+        assert!(s.contains("reserved"), "hint: {s}");
+    }
+
+    #[test]
+    fn unknown_code_does_not_claim_to_be_retryable() {
+        // Codes this build predates must not be advertised as retryable —
+        // that is how a script hot-loops against a wedged server.
+        let e = RenderableError::from_server(0xEEEE, "something new");
+        let s = render(&e);
+        assert!(s.contains("Unknown"), "name: {s}");
+        assert!(
+            !s.contains("back off and retry"),
+            "must not advise retry: {s}"
+        );
+    }
+
+    #[test]
+    fn deleted_codes_are_no_longer_named() {
+        // These thirteen discriminants were removed from the wire contract.
+        // A stale arm here would print a confident name for a code the
+        // server can no longer send.
+        for code in [
+            0x0009u16, 0x000B, 0x0041, 0x0042, 0x0043, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049,
+            0x004A, 0x0075, 0x0120,
+        ] {
+            let info = code_info(code);
+            assert_eq!(
+                info.name, "Unknown",
+                "deleted code 0x{code:04x} still has a name: {}",
+                info.name
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_argument_names_the_rejected_field() {
+        // The nine former codes (TextEmpty, TextTooLarge, BadMemoryKind,
+        // MalformedVector, BadModelFingerprint, BudgetTooLarge,
+        // TopKOutOfRange, …) all arrive as 0x0040 now. `field` is the only
+        // thing that tells them apart, so it has to be on the card.
+        let mut e = RenderableError::from_server(0x0040, "invalid argument");
+        e.field = Some("text".into());
+        e.expected = Some("1..=262144 bytes".into());
+        e.actual = Some("0 bytes".into());
+        let s = render(&e);
+        assert!(s.contains("field"), "field label: {s}");
+        assert!(s.contains("text"), "field value: {s}");
+        assert!(s.contains("expected"), "expected label: {s}");
+        assert!(s.contains("1..=262144 bytes"), "expected value: {s}");
+        assert!(s.contains("actual"), "actual label: {s}");
+        assert!(s.contains("0 bytes"), "actual value: {s}");
+    }
+
+    #[test]
+    fn details_rows_are_omitted_when_absent() {
+        let e = RenderableError::from_server(0x0060, "boom");
+        let s = render(&e);
+        assert!(!s.contains("field"), "no empty field row: {s}");
+        assert!(!s.contains("expected"), "no empty expected row: {s}");
+    }
+
+    #[test]
+    fn json_carries_the_structured_details() {
+        let mut e = RenderableError::from_server(0x0040, "invalid argument");
+        e.field = Some("embedding".into());
+        e.actual = Some("dim=512".into());
+        let v = e.render_json(&ctx(OutputFormat::Json));
+        assert_eq!(v["field"], "embedding");
+        assert_eq!(v["actual"], "dim=512");
+        assert!(v["expected"].is_null(), "absent expected stays null");
     }
 }

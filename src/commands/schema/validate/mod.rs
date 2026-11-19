@@ -21,6 +21,7 @@ pub async fn run(
     let resp = client
         .validate_schema(&SchemaValidateRequest {
             schema_document: source,
+            act_as: None,
         })
         .await?;
 

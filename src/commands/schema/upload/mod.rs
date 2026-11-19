@@ -25,6 +25,7 @@ pub async fn run(
         dry_run: false,
         allow_breaking: false,
         request_id: new_id(),
+        act_as: None,
     };
     let resp = client.upload_schema(&request).await?;
 

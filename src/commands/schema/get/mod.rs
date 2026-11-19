@@ -20,6 +20,9 @@ pub async fn run(
         .get_schema(&SchemaGetRequest {
             namespace: args.namespace,
             version: args.version,
+            // brain-shell speaks as the connected principal; it never
+            // impersonates another identity.
+            act_as: None,
         })
         .await?;
 

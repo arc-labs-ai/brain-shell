@@ -645,7 +645,7 @@ async fn print_caps(client: &BrainClient) {
     println!("  idle_timeout_seconds = {}", features.idle_timeout_seconds);
 
     match client
-        .capabilities(&brain_db_sdk::wire::types::GetCapabilitiesRequest {})
+        .capabilities(&brain_db_sdk::wire::types::GetCapabilitiesRequest { act_as: None })
         .await
     {
         Ok(resp) => {

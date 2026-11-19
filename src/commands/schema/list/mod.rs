@@ -21,6 +21,7 @@ pub async fn run(
             namespace: namespace.clone(),
             limit: 0,
             cursor: Vec::new(),
+            act_as: None,
         })
         .await?;
 
