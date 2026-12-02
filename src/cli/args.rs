@@ -17,7 +17,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::error::BrainError;
+use brain_db_sdk::ClientConfig;
 use clap::{CommandFactory, Parser};
+use clap::parser::ValueSource;
 
 use crate::cli::config::Config;
 use crate::cli::credential::{self, CredentialInputs};
@@ -45,6 +47,9 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let sources = Cli::command()
+        .try_get_matches_from(&argv)
+        .ok();
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(e) => {
@@ -98,17 +103,26 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     // Resolve (server, token) from --profile / --token / active_profile.
     // No credential means no connection; abort before dialing.
     let token = cli.global.token.clone().filter(|t| !t.is_empty());
-    let server_override = if cli.global.server != crate::parser::command::DEFAULT_SERVER {
-        Some(cli.global.server.clone())
-    } else {
-        None
-    };
+    let server_override = cli.global.server.as_deref();
     let resolved = match credential::resolve(
         &settings_file,
         &CredentialInputs {
-            profile_flag: cli.global.profile.as_deref(),
-            token: token.as_deref(),
-            server_override: server_override.as_deref(),
+            profile_flag: cli.global.profile.as_deref().map(|value| credential::SourcedInput {
+                value,
+                source: input_source(sources.as_ref(), "profile"),
+            }),
+            token: token.as_deref().map(|value| credential::SourcedInput {
+                value,
+                source: input_source(sources.as_ref(), "token"),
+            }),
+            url: cli.global.url.as_deref().map(|value| credential::SourcedInput {
+                value,
+                source: input_source(sources.as_ref(), "url"),
+            }),
+            server_override: server_override.map(|value| credential::SourcedInput {
+                value,
+                source: input_source(sources.as_ref(), "server"),
+            }),
         },
     ) {
         Ok(r) => r,
@@ -117,7 +131,7 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let profile_name = resolved.source.profile_name().map(str::to_owned);
+    let profile_name = Some(resolved.source.display_name().to_owned());
 
     let addr = match parse_server(&resolved.server) {
         Ok(a) => a,
@@ -127,7 +141,7 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
         }
     };
 
-    let timeout = Duration::from_secs(cli.global.timeout);
+    let timeout = resolved.request_timeout.unwrap_or_else(|| Duration::from_secs(cli.global.timeout));
 
     // Output format: per-invocation flag > persisted setting > `Auto`.
     let output_format = cli.global.output.clone().unwrap_or(match settings.output {
@@ -140,9 +154,14 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     // overloaded server doesn't make the tool fail outright; auth / version
     // errors still fail fast. Exit code reflects the failure class.
     let connect_policy = brain_db_sdk::retry::RetryPolicy::default();
-    let client =
-        match connection::connect_with_retry(addr, timeout, &resolved.token, &connect_policy).await
-        {
+    let mut url_config: Option<ClientConfig> = resolved.url_config.clone();
+    if let Some(config) = url_config.as_mut() {
+        config.request_timeout = Some(timeout);
+    }
+    let client = match match url_config.clone() {
+        Some(config) => connection::connect_with_retry_config(addr, config, &connect_policy).await,
+        None => connection::connect_with_retry(addr, timeout, &resolved.token, &connect_policy).await,
+    } {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("connect failed: {e}");
@@ -157,10 +176,11 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     // The server derives the tenant namespace from auth and reports it in the
     // handshake; capture it for the prompt + `\info`. The client never sends it.
     session.namespace = client.namespace().to_string();
+    session.url_namespace = resolved.namespace.clone();
 
     // ── bare `brain` / `brain shell` → launch the interactive REPL ─
     if matches!(cli.subcommand, None | Some(Command::Shell)) {
-        return match crate::repl::run_loop(session, client, resolved.token, profile_name).await {
+        return match crate::repl::run_loop(session, client, resolved.token, profile_name, url_config).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -260,6 +280,14 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     }
 }
 
+fn input_source(matches: Option<&clap::ArgMatches>, id: &str) -> credential::InputSource {
+    matches
+        .and_then(|m| m.value_source(id))
+        .filter(|source| *source == ValueSource::CommandLine)
+        .map(|_| credential::InputSource::Flag)
+        .unwrap_or(credential::InputSource::Environment)
+}
+
 // ---------------------------------------------------------------------------
 // brain config <subcommand>
 // ---------------------------------------------------------------------------
@@ -354,7 +382,7 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
         ProfileCommand::List => {
             if config.profiles().is_empty() {
                 println!(
-                    "(no profiles — `brain profile add <name> --server <addr> --token <key>`)"
+                    "(no profiles — `brain profile add <name> --url <url>`, or --server with --token)"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -366,7 +394,7 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
                 } else {
                     " "
                 };
-                println!("{marker:<2} {:<20} {}", name, entry.server);
+                println!("{marker:<2} {:<20} {}", name, entry.server.as_deref().unwrap_or("(URL profile)"));
             }
             ExitCode::SUCCESS
         }
@@ -376,9 +404,9 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
                 Some(n) => match config.get_profile(&n) {
                     Ok(e) => {
                         println!("name   = {n}");
-                        println!("server = {}", e.server);
+                        println!("server = {}", e.server.as_deref().unwrap_or("(URL profile)"));
                         // Never print the token; just confirm one is set.
-                        println!("token  = {}", redact(&e.token));
+                        println!("token  = {}", e.token.as_deref().map(redact).unwrap_or_else(|| "(URL profile)".to_owned()));
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -409,19 +437,50 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
             }
         },
         ProfileCommand::Add { name } => {
+            // A profile holds either a connection URL or a (server, token)
+            // pair, never both. The URL is never echoed back: it carries the
+            // credential.
+            if let Some(url) = globals.url.as_deref().filter(|u| !u.is_empty()) {
+                if globals.token.as_deref().is_some_and(|t| !t.is_empty())
+                    || globals.server.is_some()
+                {
+                    eprintln!(
+                        "error: `profile add` takes --url, or --server with --token, not both"
+                    );
+                    return ExitCode::from(2);
+                }
+                return match config.set_url_profile(&name, url) {
+                    Ok(()) => match config.save() {
+                        Ok(()) => {
+                            println!("added profile '{name}' → connection URL");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::from(1)
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(2)
+                    }
+                };
+            }
             let token = match globals.token.as_deref().filter(|t| !t.is_empty()) {
                 Some(t) => t,
                 None => {
                     eprintln!(
-                        "error: `profile add` requires --token (or BRAIN_TOKEN) for the API key"
+                        "error: `profile add` requires --url, or --token (or BRAIN_TOKEN) \
+                         with an optional --server"
                     );
                     return ExitCode::from(2);
                 }
             };
-            match config.add_profile(&name, &globals.server, token) {
+            let server = globals.server.as_deref().unwrap_or(crate::parser::command::DEFAULT_SERVER);
+            match config.add_profile(&name, server, token) {
                 Ok(()) => match config.save() {
                     Ok(()) => {
-                        println!("added profile '{name}' → {}", globals.server);
+                        println!("added profile '{name}' → {server}");
                         ExitCode::SUCCESS
                     }
                     Err(e) => {

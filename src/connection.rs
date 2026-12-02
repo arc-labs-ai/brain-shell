@@ -27,6 +27,16 @@ pub async fn connect(
     let auth = Auth::Token(token.as_bytes().to_vec());
     let mut config = ClientConfig::new(auth);
     config.request_timeout = Some(timeout);
+    connect_with_config(addr, config).await
+}
+
+pub async fn connect_with_config(
+    addr: SocketAddr,
+    mut config: ClientConfig,
+) -> Result<BrainClient, BrainError> {
+    if config.request_timeout.is_none() {
+        config.request_timeout = Some(Duration::from_secs(30));
+    }
     BrainClient::connect_with(addr, config).await
 }
 
@@ -83,6 +93,26 @@ pub async fn connect_with_retry(
                             eprintln!("connect to {addr} failed ({err}); retrying …");
                         }
                     }
+                    attempt += 1;
+                }
+                RetryStep::GiveUp => return Err(err),
+            },
+        }
+    }
+}
+
+pub async fn connect_with_retry_config(
+    addr: SocketAddr,
+    config: ClientConfig,
+    policy: &RetryPolicy,
+) -> Result<BrainClient, BrainError> {
+    let mut attempt: u32 = 1;
+    loop {
+        match connect_with_config(addr, config.clone()).await {
+            Ok(client) => return Ok(client),
+            Err(err) => match policy.step(attempt, &err) {
+                RetryStep::Retry(delay) => {
+                    if let Some(d) = delay { tokio::time::sleep(d).await; }
                     attempt += 1;
                 }
                 RetryStep::GiveUp => return Err(err),

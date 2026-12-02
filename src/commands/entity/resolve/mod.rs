@@ -8,7 +8,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
-    EntityResolveRequest, EntityResolveResponse, ResolutionOutcomeWire,
+    ActAs, EntityResolveRequest, EntityResolveResponse, ResolutionOutcomeWire,
 };
 use brain_db_sdk::BrainClient;
 
@@ -20,10 +20,10 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: EntityResolveArgs,
 ) -> Result<Rendered, BrainError> {
-    let resp = resolve(client, &args).await?;
+    let resp = resolve(client, &args, session.effective_act_as()).await?;
     Ok(Box::new(render(&resp)))
 }
 
@@ -31,10 +31,11 @@ pub async fn run(
 pub(crate) async fn resolve(
     client: &BrainClient,
     args: &EntityResolveArgs,
+    act_as: Option<ActAs>,
 ) -> Result<EntityResolveResponse, BrainError> {
     client
         .resolve_entity(&EntityResolveRequest {
-            act_as: None,
+            act_as,
             candidate_name: args.name.clone(),
             resolution_context: args.session.clone().unwrap_or_default(),
             entity_type_hint: args.type_id,
@@ -51,6 +52,7 @@ fn outcome_label(outcome: ResolutionOutcomeWire) -> &'static str {
         ResolutionOutcomeWire::Created => "created",
         ResolutionOutcomeWire::Ambiguous => "ambiguous",
         ResolutionOutcomeWire::NotFound => "not_found",
+        ResolutionOutcomeWire::Unknown => "unknown outcome",
     }
 }
 
@@ -76,6 +78,7 @@ fn render(resp: &EntityResolveResponse) -> AdHocTable {
             }
         }
         ResolutionOutcomeWire::NotFound => {}
+        ResolutionOutcomeWire::Unknown => {}
     }
 
     AdHocTable {

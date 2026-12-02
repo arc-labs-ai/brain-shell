@@ -35,7 +35,8 @@ const HEADER: &str = "\
 # and `brain profile add`. Delete the file to reset everything.
 #
 # Settings are persistent shell preferences. Credential profiles under
-# [profiles.<name>] each pin a server endpoint and an API-key token —
+# [profiles.<name>] each pin either a connection URL or a server endpoint
+# with an API-key token, never both —
 # the shell authenticates with one of them. Pass `--profile <name>`,
 # set `settings.active_profile`, or pass `--token` / BRAIN_TOKEN. This
 # file holds secrets and is written chmod 600.
@@ -90,8 +91,8 @@ pub enum OutputPref {
     Json,
 }
 
-/// A named credential profile: a server endpoint plus the API-key
-/// token used to authenticate to it.
+/// A named credential profile: either a server endpoint plus the API-key
+/// token, or a complete connection URL.
 ///
 /// The `Debug` impl deliberately redacts the token — this struct is
 /// reachable from diagnostics and a leaked secret in a log line is a
@@ -99,10 +100,15 @@ pub enum OutputPref {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEntry {
-    /// Wire endpoint (`host:port`) the profile connects to.
-    pub server: String,
+    /// Wire endpoint (`host:port`) when this is a server/token profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     /// API-key token presented at handshake. Never rendered.
-    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Complete Brain connection URL when this is a URL profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl fmt::Debug for ProfileEntry {
@@ -111,6 +117,7 @@ impl fmt::Debug for ProfileEntry {
         f.debug_struct("ProfileEntry")
             .field("server", &self.server)
             .field("token", &"<redacted>")
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -168,6 +175,9 @@ pub enum ConfigError {
 
     #[error("profile '{name}' has an empty {field}")]
     ProfileEmptyField { name: String, field: &'static str },
+
+    #[error("profile '{name}' must contain exactly one credential form: either server + token or url (not both or neither)")]
+    ProfileCredentialForm { name: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -218,10 +228,8 @@ impl Config {
                         source,
                     }
                 })?;
-                Ok(Self {
-                    file,
-                    path: path.to_path_buf(),
-                })
+                validate_profiles(&file)?;
+                Ok(Self { file, path: path.to_path_buf() })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 file: ConfigFile::default(),
@@ -416,8 +424,29 @@ impl Config {
         self.file.profiles.insert(
             name.to_owned(),
             ProfileEntry {
-                server: server.to_owned(),
-                token: token.to_owned(),
+                server: Some(server.to_owned()),
+                token: Some(token.to_owned()),
+                url: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Insert (or replace) a URL-backed profile.
+    pub fn set_url_profile(&mut self, name: &str, url: &str) -> Result<(), ConfigError> {
+        validate_profile_name(name)?;
+        if url.trim().is_empty() {
+            return Err(ConfigError::ProfileEmptyField {
+                name: name.to_owned(),
+                field: "url",
+            });
+        }
+        self.file.profiles.insert(
+            name.to_owned(),
+            ProfileEntry {
+                server: None,
+                token: None,
+                url: Some(url.to_owned()),
             },
         );
         Ok(())
@@ -564,6 +593,17 @@ fn validate_profile_name(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_profiles(file: &ConfigFile) -> Result<(), ConfigError> {
+    for (name, entry) in &file.profiles {
+        let server_token = entry.server.is_some() && entry.token.is_some();
+        let any_server_token = entry.server.is_some() || entry.token.is_some();
+        if server_token == entry.url.is_some() || (any_server_token && !server_token) {
+            return Err(ConfigError::ProfileCredentialForm { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
 /// Cheap Levenshtein-1 plus prefix heuristic for "did you mean".
 fn closest_key(needle: &str, haystack: &[&str]) -> Option<String> {
     haystack
@@ -648,8 +688,8 @@ mod tests {
         assert_eq!(re.file.settings.active_profile.as_deref(), Some("work"));
         assert_eq!(re.file.profiles.len(), 1);
         let p = re.get_profile("work").unwrap();
-        assert_eq!(p.server, "127.0.0.1:9090");
-        assert_eq!(p.token, "sk-secret-token");
+        assert_eq!(p.server.as_deref(), Some("127.0.0.1:9090"));
+        assert_eq!(p.token.as_deref(), Some("sk-secret-token"));
     }
 
     #[test]
@@ -780,8 +820,8 @@ mod tests {
         let mut c = Config::load_or_default_at(&cfg_path(&t)).unwrap();
         c.add_profile("work", "10.0.0.5:9090", "sk-abc").unwrap();
         let e = c.get_profile("work").unwrap();
-        assert_eq!(e.server, "10.0.0.5:9090");
-        assert_eq!(e.token, "sk-abc");
+        assert_eq!(e.server.as_deref(), Some("10.0.0.5:9090"));
+        assert_eq!(e.token.as_deref(), Some("sk-abc"));
     }
 
     #[test]
@@ -803,8 +843,8 @@ mod tests {
         c.set_profile("work", "h:1", "t1").unwrap();
         c.set_profile("work", "h:2", "t2").unwrap();
         let e = c.get_profile("work").unwrap();
-        assert_eq!(e.server, "h:2");
-        assert_eq!(e.token, "t2");
+        assert_eq!(e.server.as_deref(), Some("h:2"));
+        assert_eq!(e.token.as_deref(), Some("t2"));
     }
 
     #[test]
@@ -822,6 +862,22 @@ mod tests {
             c.add_profile("a", "h:1", "  ").unwrap_err(),
             ConfigError::ProfileEmptyField { field: "token", .. }
         ));
+    }
+
+    #[test]
+    fn url_profile_round_trips_and_mixed_forms_name_profile() {
+        let t = TempDir::new().unwrap();
+        let path = cfg_path(&t);
+        let mut c = Config::load_or_default_at(&path).unwrap();
+        c.set_url_profile("cloud", "brain://brain_KEY@127.0.0.1:18080").unwrap();
+        c.save().unwrap();
+        let re = Config::load_or_default_at(&path).unwrap();
+        let p = re.get_profile("cloud").unwrap();
+        assert_eq!(p.url.as_deref(), Some("brain://brain_KEY@127.0.0.1:18080"));
+
+        fs::write(&path, "[profiles.bad]\nserver = \"h:1\"\nurl = \"brain://x@h:1\"\n").unwrap();
+        let err = Config::load_or_default_at(&path).unwrap_err();
+        assert!(err.to_string().contains("profile 'bad'"));
     }
 
     #[test]
@@ -844,7 +900,7 @@ mod tests {
         c.add_profile("work", "h:1", "secret").unwrap();
         c.set_active_profile("work").unwrap();
         let removed = c.remove_profile("work").unwrap();
-        assert_eq!(removed.token, "secret");
+        assert_eq!(removed.token.as_deref(), Some("secret"));
         assert!(c.get_profile("work").is_err());
         // active_profile must no longer dangle.
         assert!(c.active_profile().is_none());
@@ -884,8 +940,9 @@ mod tests {
     #[test]
     fn profile_debug_redacts_token() {
         let e = ProfileEntry {
-            server: "127.0.0.1:9090".into(),
-            token: "super-secret-Bearer".into(),
+            server: Some("127.0.0.1:9090".into()),
+            token: Some("super-secret-Bearer".into()),
+            url: None,
         };
         let dbg = format!("{e:?}");
         assert!(!dbg.contains("super-secret"), "token leaked: {dbg}");

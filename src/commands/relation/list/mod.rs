@@ -8,7 +8,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
-    RelationListFromRequest, RelationListToRequest, RelationView, WireUuid,
+    ActAs, RelationListFromRequest, RelationListToRequest, RelationView, WireUuid,
 };
 use brain_db_sdk::BrainClient;
 
@@ -20,7 +20,7 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: RelationListArgs,
 ) -> Result<Rendered, BrainError> {
     let from = match &args.from {
@@ -36,17 +36,17 @@ pub async fn run(
     let items: Vec<RelationView> = match (from, to) {
         (Some(from_entity), None) => {
             client
-                .list_relations_from(&from_request(from_entity, type_filter, args.limit))
+                .list_relations_from(&from_request(from_entity, type_filter, args.limit, session.effective_act_as()))
                 .await?
         }
         (None, Some(to_entity)) => {
             client
-                .list_relations_to(&to_request(to_entity, type_filter, args.limit))
+                .list_relations_to(&to_request(to_entity, type_filter, args.limit, session.effective_act_as()))
                 .await?
         }
         (Some(from_entity), Some(to_entity)) => {
             let all = client
-                .list_relations_from(&from_request(from_entity, type_filter, args.limit))
+                .list_relations_from(&from_request(from_entity, type_filter, args.limit, session.effective_act_as()))
                 .await?;
             all.into_iter()
                 .filter(|r| r.to_entity == to_entity)
@@ -84,9 +84,9 @@ pub async fn run(
     }))
 }
 
-fn from_request(from_entity: WireUuid, type_filter: String, limit: u32) -> RelationListFromRequest {
+fn from_request(from_entity: WireUuid, type_filter: String, limit: u32, act_as: Option<ActAs>) -> RelationListFromRequest {
     RelationListFromRequest {
-        act_as: None,
+        act_as,
         from_entity,
         relation_type_filter: type_filter,
         time_range_start_unix_nanos: 0,
@@ -98,9 +98,9 @@ fn from_request(from_entity: WireUuid, type_filter: String, limit: u32) -> Relat
     }
 }
 
-fn to_request(to_entity: WireUuid, type_filter: String, limit: u32) -> RelationListToRequest {
+fn to_request(to_entity: WireUuid, type_filter: String, limit: u32, act_as: Option<ActAs>) -> RelationListToRequest {
     RelationListToRequest {
-        act_as: None,
+        act_as,
         to_entity,
         relation_type_filter: type_filter,
         time_range_start_unix_nanos: 0,

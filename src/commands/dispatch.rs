@@ -44,6 +44,10 @@ pub async fn dispatch_command(
             op: "encode",
             result: commands::encode::run(client, session, a).await,
         },
+        Command::Use(a) => Dispatched::Ran {
+            op: "use",
+            result: commands::use_space::run(client, session, a).await,
+        },
         Command::Recall(a) => Dispatched::Ran {
             op: "recall",
             result: commands::recall::run(client, session, a).await,
@@ -142,7 +146,7 @@ pub async fn dispatch_command(
 #[must_use]
 pub fn deferred_verb_name(cmd: &Command) -> Option<&'static str> {
     match cmd {
-        Command::Encode(_) | Command::Recall(_) | Command::Forget(_) => None,
+        Command::Encode(_) | Command::Recall(_) | Command::Forget(_) | Command::Use(_) => None,
         Command::Config(_)
         | Command::Profile(_)
         | Command::GenerateCompletion(_)

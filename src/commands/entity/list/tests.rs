@@ -7,7 +7,7 @@ fn build_request_maps_filters() {
         limit: 25,
         prefix: Some("Pri".into()),
     };
-    let req = build_request(&args).unwrap();
+    let req = build_request(&args, None).unwrap();
     assert_eq!(req.entity_type_id, 3);
     assert_eq!(req.name_prefix, "Pri");
     assert_eq!(req.limit, 25);
@@ -20,7 +20,7 @@ fn build_request_no_type_is_zero() {
         limit: 50,
         prefix: None,
     };
-    let req = build_request(&args).unwrap();
+    let req = build_request(&args, None).unwrap();
     assert_eq!(req.entity_type_id, 0);
     assert!(req.name_prefix.is_empty());
 }
@@ -32,5 +32,5 @@ fn build_request_rejects_non_numeric_type() {
         limit: 50,
         prefix: None,
     };
-    assert!(matches!(build_request(&args), Err(BrainError::Protocol(_))));
+    assert!(matches!(build_request(&args, None), Err(BrainError::Protocol(_))));
 }

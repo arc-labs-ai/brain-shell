@@ -18,14 +18,14 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: EntityNeighborsArgs,
 ) -> Result<Rendered, BrainError> {
     let root_id = parse_wire_id(&args.id, "entity id")?;
 
     let out = client
         .list_relations_from(&RelationListFromRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             from_entity: root_id,
             relation_type_filter: String::new(),
             time_range_start_unix_nanos: 0,
@@ -38,7 +38,7 @@ pub async fn run(
         .await?;
     let into = client
         .list_relations_to(&RelationListToRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             to_entity: root_id,
             relation_type_filter: String::new(),
             time_range_start_unix_nanos: 0,

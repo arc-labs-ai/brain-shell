@@ -24,22 +24,22 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: EntityShowArgs,
 ) -> Result<Rendered, BrainError> {
-    let entity_id = resolve_id(client, &args).await?;
+    let entity_id = resolve_id(client, &args, session.effective_act_as()).await?;
 
     let resp = client
         .get_entity(&brain_db_sdk::wire::types::EntityGetRequest {
             entity_id,
-            act_as: None,
+            act_as: session.effective_act_as(),
         })
         .await?;
     let entity = resp.entity;
 
     let relations_out = client
         .list_relations_from(&RelationListFromRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             from_entity: entity_id,
             relation_type_filter: String::new(),
             time_range_start_unix_nanos: 0,
@@ -52,7 +52,7 @@ pub async fn run(
         .await?;
     let relations_in = client
         .list_relations_to(&RelationListToRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             to_entity: entity_id,
             relation_type_filter: String::new(),
             time_range_start_unix_nanos: 0,
@@ -66,7 +66,7 @@ pub async fn run(
 
     let statements = client
         .list_statements(&StatementListRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             subject: entity_id,
             predicate: String::new(),
             kind: 0,
@@ -111,7 +111,7 @@ pub async fn run(
 /// Turn the positional into an entity id. A valid UUID is used directly; a
 /// non-id name is resolved via ENTITY_RESOLVE when `--type <id>` is given.
 /// Without a type, the name case is a clean error (the resolver needs a hint).
-async fn resolve_id(client: &BrainClient, args: &EntityShowArgs) -> Result<[u8; 16], BrainError> {
+async fn resolve_id(client: &BrainClient, args: &EntityShowArgs, act_as: Option<brain_db_sdk::wire::types::ActAs>) -> Result<[u8; 16], BrainError> {
     if let Ok(id) = parse_wire_id(&args.id_or_name, "entity id") {
         return Ok(id);
     }
@@ -130,6 +130,7 @@ async fn resolve_id(client: &BrainClient, args: &EntityShowArgs) -> Result<[u8; 
             session: None,
             allow_create: false,
         },
+        act_as,
     )
     .await?;
 
@@ -146,6 +147,7 @@ async fn resolve_id(client: &BrainClient, args: &EntityShowArgs) -> Result<[u8; 
             "no entity named `{}` for type {type_id}",
             args.id_or_name
         ))),
+        ResolutionOutcomeWire::Unknown => Err(BrainError::Protocol("entity resolution returned unknown outcome".into())),
     }
 }
 

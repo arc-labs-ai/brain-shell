@@ -25,7 +25,7 @@ pub async fn run(
             let request = TxnBeginRequest {
                 txn_id: brain_db_sdk::new_id(),
                 timeout_seconds: idle_timeout,
-                act_as: None,
+                act_as: session.effective_act_as(),
             };
             let resp = client.txn_begin(&request).await?;
             session.active_txn = Some(resp.txn_id);

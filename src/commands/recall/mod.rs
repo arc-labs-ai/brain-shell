@@ -55,7 +55,7 @@ pub async fn run(
     });
 
     let request = RecallRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         trace: false,
         scope: args.scope.into_wire(),
         cue_text: args.query,

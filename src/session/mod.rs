@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::MemoryId;
 use crate::parser::OutputFormatArg;
+use brain_db_sdk::wire::types::ActAs;
 
 /// Default cap on remembered memory ids for `$N` aliases + completion.
 pub const RECENT_ID_CAP: usize = 100;
@@ -43,6 +44,11 @@ pub struct Session {
     /// connect and refreshed on reconnect. Empty == the reserved `brain`
     /// system namespace (no tenant). Surfaced in the prompt + `\info`.
     pub namespace: String,
+    /// Namespace named by a Form A connection URL, if any.
+    pub url_namespace: Option<String>,
+    /// Session-wide delegated identity, applied to every request that carries
+    /// `act_as` on the wire.
+    pub act_as: Option<ActAs>,
 }
 
 impl Session {
@@ -58,6 +64,8 @@ impl Session {
             server,
             authenticated: false,
             namespace: String::new(),
+            url_namespace: None,
+            act_as: None,
         }
     }
 
@@ -82,6 +90,8 @@ impl Session {
             server,
             authenticated: false,
             namespace: String::new(),
+            url_namespace: None,
+            act_as: None,
         }
     }
 
@@ -130,6 +140,9 @@ impl Session {
     pub fn effective_session(&self, explicit: Option<u64>) -> u64 {
         explicit.or(self.sticky_session).unwrap_or(0)
     }
+
+    #[must_use]
+    pub fn effective_act_as(&self) -> Option<ActAs> { self.act_as.clone() }
 
     /// Read-only snapshot of the recent-id ring. Used by tests and
     /// formatter code that wants a `Vec` without holding the mutex.
@@ -199,6 +212,16 @@ mod tests {
     fn prompt_empty_namespace_is_omitted() {
         let s = Session::new(addr(), OutputFormatArg::Table);
         assert!(!s.prompt().contains("ns="));
+    }
+
+    #[test]
+    fn effective_act_as_carries_the_session_default_and_clear_restores_none() {
+        let mut s = Session::new(addr(), OutputFormatArg::Table);
+        assert!(s.effective_act_as().is_none());
+        s.act_as = Some(ActAs { namespace: "acme".into(), space: "user-7".into(), grant: 0 });
+        assert_eq!(s.effective_act_as().unwrap().space, "user-7");
+        s.act_as = None;
+        assert!(s.effective_act_as().is_none());
     }
 
     #[test]

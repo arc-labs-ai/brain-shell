@@ -27,7 +27,7 @@ path = "src/main.rs"
 # `[patch.crates-io]` at the bottom redirects to the sibling checkout for
 # local co-development, so this repo builds standalone (from crates.io) and
 # in the side-by-side layout (from the path) without edits.
-brain-db-sdk = "0.1"
+brain-db-sdk = "0.4"
 
 # Async runtime — the SDK transport is tokio-based.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util"] }

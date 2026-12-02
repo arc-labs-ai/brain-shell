@@ -18,7 +18,7 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: StatementListArgs,
 ) -> Result<Rendered, BrainError> {
     let subject = match &args.subject {
@@ -31,7 +31,7 @@ pub async fn run(
     };
 
     let request = StatementListRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         subject,
         predicate: args.predicate.clone().unwrap_or_default(),
         kind: 0,

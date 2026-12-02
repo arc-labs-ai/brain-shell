@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
-    EdgeKindWire, EncodeRequest, EncodeResponse, EventType, StageAuditStatus, StageKind,
+    ActAs, EdgeKindWire, EncodeRequest, EncodeResponse, EventType, StageAuditStatus, StageKind,
     StageOutcome, StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
 };
 use brain_db_sdk::BrainClient;
@@ -66,7 +66,7 @@ pub async fn run(
     // decided server-side — the client supplies only the text and routing
     // metadata. There is no client knob for any of them.
     let request = EncodeRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         wait: Default::default(),
         allow_duplicates: false,
         text: text.clone(),
@@ -90,7 +90,14 @@ pub async fn run(
             }
             WatchPlan::Watch => {
                 let (stages, auto_edges) =
-                    watch_after_encode(client, &resp, args.wait, auto_edge_window).await;
+                    watch_after_encode(
+                        client,
+                        &resp,
+                        args.wait,
+                        auto_edge_window,
+                        session.effective_act_as(),
+                    )
+                    .await;
                 if let Some(stages) = stages {
                     rendered = rendered.with_stage_results(stages);
                 }
@@ -136,6 +143,7 @@ async fn watch_after_encode(
     resp: &EncodeResponse,
     wait_stages: bool,
     auto_edge_window: Option<Duration>,
+    act_as: Option<ActAs>,
 ) -> (Option<StageResultsDelta>, Option<AutoEdgesDelta>) {
     let pending = &resp.pending_stages;
 
@@ -153,7 +161,7 @@ async fn watch_after_encode(
     }
 
     let request = SubscribeRequest {
-        act_as: None,
+        act_as,
         filter: SubscriptionFilter {
             memory_ids: None,
             session_filter: Some(vec![resp.session_id]),
@@ -364,6 +372,7 @@ fn outcome_label(outcome: StageOutcome) -> StageOutcomeLabel {
         StageOutcome::Ok => StageOutcomeLabel::Ok,
         StageOutcome::Empty => StageOutcomeLabel::Empty,
         StageOutcome::Failed => StageOutcomeLabel::Failed,
+        StageOutcome::Unknown => StageOutcomeLabel::Failed,
     }
 }
 

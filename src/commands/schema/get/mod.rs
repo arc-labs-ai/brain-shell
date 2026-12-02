@@ -13,7 +13,7 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: SchemaGetArgs,
 ) -> Result<Rendered, BrainError> {
     let resp = client
@@ -22,7 +22,7 @@ pub async fn run(
             version: args.version,
             // brain-shell speaks as the connected principal; it never
             // impersonates another identity.
-            act_as: None,
+            act_as: session.effective_act_as(),
         })
         .await?;
 

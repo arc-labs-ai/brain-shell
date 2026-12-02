@@ -18,13 +18,13 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: StatementShowArgs,
 ) -> Result<Rendered, BrainError> {
     let statement_id = parse_wire_id(&args.id, "statement id")?;
     let resp = client
         .get_statement(&StatementGetRequest {
-            act_as: None,
+            act_as: session.effective_act_as(),
             statement_id,
             follow_supersession: false,
         })

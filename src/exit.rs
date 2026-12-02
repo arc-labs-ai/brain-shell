@@ -32,6 +32,7 @@ pub const SERVER: u8 = 6;
 #[must_use]
 pub fn for_error(err: &BrainError) -> u8 {
     match err {
+        BrainError::Url { .. } => USAGE,
         // Local transport failed mid-flight, the peer hung up, or we ran out of
         // time — all transient, a retry could succeed.
         BrainError::Io(_) | BrainError::Closed | BrainError::Timeout(_) => UNAVAILABLE,

@@ -12,7 +12,7 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: SchemaListArgs,
 ) -> Result<Rendered, BrainError> {
     let namespace = args.namespace.clone();
@@ -21,7 +21,7 @@ pub async fn run(
             namespace: namespace.clone(),
             limit: 0,
             cursor: Vec::new(),
-            act_as: None,
+            act_as: session.effective_act_as(),
         })
         .await?;
 

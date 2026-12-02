@@ -18,6 +18,7 @@ pub mod subscribe;
 pub mod txn;
 pub mod typed_graph;
 pub mod unlink;
+pub mod use_space;
 
 pub use dispatch::{deferred_verb_name, dispatch_command, Dispatched};
 

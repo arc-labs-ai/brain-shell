@@ -14,14 +14,15 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: SchemaValidateArgs,
 ) -> Result<Rendered, BrainError> {
     let source = super::read_source(&args.from_file)?;
     let resp = client
         .validate_schema(&SchemaValidateRequest {
             schema_document: source,
-            act_as: None,
+            scope: brain_db_sdk::wire::types::SchemaScope::default(),
+            act_as: session.effective_act_as(),
         })
         .await?;
 

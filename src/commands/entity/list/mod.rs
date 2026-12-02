@@ -6,7 +6,7 @@
 //! rather than silently ignored.
 
 use brain_db_sdk::error::BrainError;
-use brain_db_sdk::wire::types::EntityListRequest;
+use brain_db_sdk::wire::types::{ActAs, EntityListRequest};
 use brain_db_sdk::BrainClient;
 
 use crate::commands::typed_graph::id_to_string;
@@ -17,10 +17,10 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: EntityListArgs,
 ) -> Result<Rendered, BrainError> {
-    let request = build_request(&args)?;
+    let request = build_request(&args, session.effective_act_as())?;
     let items = client.list_entities(&request).await?;
 
     let rows: Vec<Vec<String>> = items
@@ -50,7 +50,7 @@ pub async fn run(
 /// Build the wire request from parsed args. `--type` must be a numeric
 /// entity type id; `0` (the wire's "no filter" sentinel) is used when the
 /// flag is absent.
-fn build_request(args: &EntityListArgs) -> Result<EntityListRequest, BrainError> {
+fn build_request(args: &EntityListArgs, act_as: Option<ActAs>) -> Result<EntityListRequest, BrainError> {
     let entity_type_id = match &args.type_qname {
         None => 0,
         Some(s) => s.trim().parse::<u32>().map_err(|_| {
@@ -60,7 +60,7 @@ fn build_request(args: &EntityListArgs) -> Result<EntityListRequest, BrainError>
         })?,
     };
     Ok(EntityListRequest {
-        act_as: None,
+        act_as,
         entity_type_id,
         name_prefix: args.prefix.clone().unwrap_or_default(),
         mention_count_min: 0,

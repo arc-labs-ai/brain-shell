@@ -33,7 +33,7 @@ pub async fn run(
     };
 
     let request = PlanRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         trace: false,
         start: PlanState::ByText(args.from),
         goal: PlanState::ByText(args.to),

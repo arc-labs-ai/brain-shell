@@ -32,7 +32,7 @@ pub async fn run(
     };
 
     let request = ReasonRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         trace: false,
         observation: ObservationInput::ByText(args.observation),
         depth: args.depth,

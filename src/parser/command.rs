@@ -42,8 +42,13 @@ pub struct Cli {
 #[derive(Debug, Args, Clone)]
 pub struct GlobalOpts {
     /// Wire-protocol endpoint (`host:port`).
-    #[arg(long, global = true, default_value = DEFAULT_SERVER, env = "BRAIN_SERVER")]
-    pub server: String,
+    #[arg(long, global = true, env = "BRAIN_SERVER")]
+    pub server: Option<String>,
+
+    /// Brain connection URL. Carries the endpoint, credential, and optional
+    /// namespace assertion; falls back to `BRAIN_URL`.
+    #[arg(long, global = true, env = "BRAIN_URL", hide_env_values = true)]
+    pub url: Option<String>,
 
     /// Credential profile to connect with (looked up in
     /// ~/.config/brain/config.toml under `[profiles.<name>]`). Selects
@@ -215,6 +220,9 @@ fn parse_output_format(s: &str) -> Result<OutputFormatArg, String> {
 /// All shell subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Set, inspect, or clear the session's delegated space.
+    #[command(name = "use")]
+    Use(UseArgs),
     /// Encode a memory (text → vector + slot).
     Encode(EncodeArgs),
     /// Recall similar memories by cue text.
@@ -267,6 +275,15 @@ pub enum Command {
     GenerateCompletion(GenerateCompletionArgs),
 }
 
+#[derive(Debug, Args, Clone)]
+pub struct UseArgs {
+    /// Space selector to use for subsequent requests.
+    pub space: Option<String>,
+    /// Return to the connection principal's own space.
+    #[arg(long, conflicts_with = "space")]
+    pub clear: bool,
+}
+
 impl Command {
     /// Canonical verb name, used by the unified help dispatcher to
     /// look up the matching `HelpVerb` fixture when the user passes
@@ -287,6 +304,7 @@ impl Command {
             Command::Unlink(_) => Some("unlink"),
             Command::Txn(_) => Some("txn"),
             Command::Subscribe(_) => Some("subscribe"),
+            Command::Use(_) => Some("use"),
             Command::Info => Some("meta"),
             // No per-verb card → caller falls through to top-level help.
             Command::Config(_)

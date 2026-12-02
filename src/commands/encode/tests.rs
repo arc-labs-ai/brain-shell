@@ -44,6 +44,10 @@ fn extractor_summary_matches_render_count_format() {
         entity_count: 3,
         statement_count: 5,
         relation_count: 0,
+        dropped_count: 0,
+        contradiction_count: 0,
+        undeclared_entity_count: 0,
+        has_active_schema: false,
         audit_status: StageAuditStatus::Succeeded,
         error_message: String::new(),
     }));
@@ -65,6 +69,10 @@ fn failed_extractor_summary_carries_the_error() {
         entity_count: 0,
         statement_count: 0,
         relation_count: 0,
+        dropped_count: 0,
+        contradiction_count: 0,
+        undeclared_entity_count: 0,
+        has_active_schema: false,
         audit_status: StageAuditStatus::Failed,
         error_message: "llm timeout".into(),
     }));

@@ -17,7 +17,7 @@
 use std::io::{self, Write};
 
 use brain_db_sdk::error::BrainError;
-use brain_db_sdk::wire::types::{SubscribeRequest, SubscriptionEvent, SubscriptionFilter};
+use brain_db_sdk::wire::types::{ActAs, SubscribeRequest, SubscriptionEvent, SubscriptionFilter};
 use brain_db_sdk::BrainClient;
 use serde_json::Value;
 
@@ -42,7 +42,7 @@ fn is_human_output(o: &OutputFormatArg) -> bool {
 
 /// Build the `SubscribeRequest` from the parsed args. `max_inflight`
 /// of 0 lets the server pick its default window.
-fn build_request(args: &SubscribeArgs) -> SubscribeRequest {
+fn build_request(args: &SubscribeArgs, act_as: Option<ActAs>) -> SubscribeRequest {
     let sessions = if args.session.is_empty() {
         None
     } else {
@@ -54,7 +54,7 @@ fn build_request(args: &SubscribeArgs) -> SubscribeRequest {
         Some(args.kind.iter().map(|k| k.into_wire()).collect())
     };
     SubscribeRequest {
-        act_as: None,
+        act_as,
         filter: SubscriptionFilter {
             memory_ids: None,
             session_filter: sessions,
@@ -73,7 +73,7 @@ pub async fn run(
     session: &mut Session,
     args: SubscribeArgs,
 ) -> Result<Rendered, BrainError> {
-    let request = build_request(&args);
+    let request = build_request(&args, session.effective_act_as());
 
     match args.collect {
         Some(n) => collect_n(client, &request, n).await,

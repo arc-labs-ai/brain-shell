@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::BrainClient;
+use brain_db_sdk::ClientConfig;
 use clap::Parser;
 use rustyline::error::ReadlineError;
 
@@ -31,6 +32,7 @@ pub async fn run(
     mut client: BrainClient,
     mut token: String,
     mut profile: Option<String>,
+    mut url_config: Option<ClientConfig>,
 ) -> anyhow::Result<()> {
     let (mut ed, history_path) = editor::build(session.recent_ids.clone())?;
 
@@ -68,7 +70,7 @@ pub async fn run(
         }
 
         if let Some(action) = parse_meta(trimmed) {
-            if handle_meta(action, &mut session, &mut client, &mut token, &mut profile).await {
+            if handle_meta(action, &mut session, &mut client, &mut token, &mut profile, &mut url_config).await {
                 break;
             }
             continue;
@@ -139,7 +141,7 @@ pub async fn run(
                         );
                     }
                     Some(cmd) => {
-                        run_one(&mut client, &mut session, cmd, &cli.global, &token).await;
+        run_one(&mut client, &mut session, cmd, &cli.global, &token, &url_config).await;
                     }
                 }
             }
@@ -159,6 +161,7 @@ async fn run_one(
     cmd: Command,
     globals: &crate::parser::GlobalOpts,
     token: &str,
+    url_config: &Option<ClientConfig>,
 ) {
     let started = Instant::now();
     let inherited_active_txn = inherits_active_txn(&cmd);
@@ -209,7 +212,7 @@ async fn run_one(
                     // Deliberately NOT an auto-retry: a write may have landed
                     // before the drop, so the user re-runs on purpose.
                     if connection::is_dead(&e) {
-                        reconnect(client, session, token).await;
+                        reconnect(client, session, token, url_config).await;
                     }
                 }
             }
@@ -229,11 +232,14 @@ async fn run_one(
 /// Re-establish the connection in place after a drop, reusing the current
 /// credential, with bounded retry/backoff. On failure the user can still
 /// reconnect manually via `\connect`.
-async fn reconnect(client: &mut BrainClient, session: &mut Session, token: &str) {
+async fn reconnect(client: &mut BrainClient, session: &mut Session, token: &str, url_config: &Option<ClientConfig>) {
     eprintln!("connection to {} lost; reconnecting…", session.server);
     let policy = brain_db_sdk::retry::RetryPolicy::default();
-    match connection::connect_with_retry(session.server, Duration::from_secs(30), token, &policy)
-        .await
+    let result = match url_config {
+        Some(config) => connection::connect_with_retry_config(session.server, config.clone(), &policy).await,
+        None => connection::connect_with_retry(session.server, Duration::from_secs(30), token, &policy).await,
+    };
+    match result
     {
         Ok(new_client) => {
             *client = new_client;
@@ -305,6 +311,7 @@ fn inherits_active_txn(cmd: &Command) -> bool {
         Command::Link(a) => a.txn.is_none(),
         Command::Unlink(a) => a.txn.is_none(),
         Command::Forget(_) | Command::Plan(_) | Command::Reason(_) => true,
+        Command::Use(_) => false,
         // Browse + extract surfaces are read-only or admin-flavored;
         // none of them implicitly bind to the active txn the way encode
         // / link / unlink do.
@@ -487,6 +494,7 @@ async fn handle_meta(
     client: &mut BrainClient,
     token: &mut String,
     profile: &mut Option<String>,
+    url_config: &mut Option<ClientConfig>,
 ) -> bool {
     match meta {
         Meta::Quit => true,
@@ -534,6 +542,9 @@ async fn handle_meta(
                             // Re-derived by the server from auth on the new
                             // connection; refresh so the prompt stays accurate.
                             session.namespace = client.namespace().to_string();
+                            session.url_namespace = None;
+                            session.act_as = None;
+                            *url_config = None;
                             println!("connected to {addr}");
                         }
                         Err(e) => eprintln!("connect failed: {e}"),
@@ -548,7 +559,7 @@ async fn handle_meta(
             false
         }
         Meta::Profile(sub) => {
-            handle_profile_sub(sub, session, client, token, profile).await;
+            handle_profile_sub(sub, session, client, token, profile, url_config).await;
             false
         }
         Meta::Namespace => {
@@ -581,7 +592,7 @@ async fn handle_meta(
             false
         }
         Meta::Caps => {
-            print_caps(client).await;
+            print_caps(client, session).await;
             false
         }
         Meta::Unknown(s) => {
@@ -623,14 +634,14 @@ fn print_whoami(client: &BrainClient, profile: Option<&str>) {
 /// connect time (the handshake snapshot, always available). The second block
 /// is the shard's *live* capability state — reranker, extractor tiers, active
 /// schema namespaces, embedding dim — fetched fresh via GET_CAPABILITIES.
-async fn print_caps(client: &BrainClient) {
-    let session = client.connection();
-    let perms = &session.permissions;
-    let features = &session.server_features;
+async fn print_caps(client: &BrainClient, session: &Session) {
+    let connection = client.connection();
+    let perms = &connection.permissions;
+    let features = &connection.server_features;
     println!("capabilities (from handshake)");
-    println!("  server_id            = {}", session.server_id);
-    println!("  wire_version         = {}", session.chosen_version);
-    println!("  bound_shard          = {}", session.bound_shard_id);
+    println!("  server_id            = {}", connection.server_id);
+    println!("  wire_version         = {}", connection.chosen_version);
+    println!("  bound_shard          = {}", connection.bound_shard_id);
     println!("  can_encode           = {}", perms.can_encode);
     println!("  can_recall           = {}", perms.can_recall);
     println!("  can_plan             = {}", perms.can_plan);
@@ -645,7 +656,7 @@ async fn print_caps(client: &BrainClient) {
     println!("  idle_timeout_seconds = {}", features.idle_timeout_seconds);
 
     match client
-        .capabilities(&brain_db_sdk::wire::types::GetCapabilitiesRequest { act_as: None })
+        .capabilities(&brain_db_sdk::wire::types::GetCapabilitiesRequest { act_as: session.effective_act_as() })
         .await
     {
         Ok(resp) => {
@@ -677,6 +688,7 @@ async fn handle_profile_sub(
     client: &mut BrainClient,
     token: &mut String,
     profile: &mut Option<String>,
+    url_config: &mut Option<ClientConfig>,
 ) {
     let mut config = match Config::load_or_default() {
         Ok(c) => c,
@@ -701,7 +713,7 @@ async fn handle_profile_sub(
                 } else {
                     " "
                 };
-                println!("{marker:<2} {:<20} {}", name, entry.server);
+                println!("{marker:<2} {:<20} {}", name, entry.server.as_deref().unwrap_or("(URL profile)"));
             }
         }
         ProfileMeta::Show(name) => {
@@ -710,7 +722,7 @@ async fn handle_profile_sub(
                 Some(n) => match config.get_profile(&n) {
                     Ok(e) => {
                         println!("name   = {n}");
-                        println!("server = {}", e.server);
+                        println!("server = {}", e.server.as_deref().unwrap_or("(URL profile)"));
                         // Never print the token; only confirm one is set.
                         println!("token  = set (••••)");
                     }
@@ -739,20 +751,31 @@ async fn handle_profile_sub(
                     return;
                 }
             };
-            let addr = match parse_server(&entry.server) {
+            let Some(server) = entry.server.as_deref() else {
+                eprintln!("error: profile '{name}' is URL-backed; reconnect using the profile at shell startup");
+                return;
+            };
+            let Some(profile_token) = entry.token.as_deref() else {
+                eprintln!("error: profile '{name}' has no token");
+                return;
+            };
+            let addr = match parse_server(server) {
                 Ok(a) => a,
                 Err(e) => {
                     eprintln!("error: profile '{name}' has an invalid server: {e}");
                     return;
                 }
             };
-            match connection::connect(addr, Duration::from_secs(30), &entry.token).await {
+            match connection::connect(addr, Duration::from_secs(30), profile_token).await {
                 Ok(new_client) => {
                     *client = new_client;
                     session.server = addr;
                     session.namespace = client.namespace().to_string();
-                    *token = entry.token;
+                    session.url_namespace = None;
+                    session.act_as = None;
+                    *token = profile_token.to_owned();
                     *profile = Some(name.clone());
+                    *url_config = None;
                     // Persist the switch so the next bare `brain` resumes here.
                     if let Err(e) = config
                         .set_active_profile(&name)

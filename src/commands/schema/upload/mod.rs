@@ -16,7 +16,7 @@ use crate::session::Session;
 
 pub async fn run(
     client: &BrainClient,
-    _session: &mut Session,
+    session: &mut Session,
     args: SchemaUploadArgs,
 ) -> Result<Rendered, BrainError> {
     let source = super::read_source(&args.from_file)?;
@@ -25,7 +25,9 @@ pub async fn run(
         dry_run: false,
         allow_breaking: false,
         request_id: new_id(),
-        act_as: None,
+
+        scope: brain_db_sdk::wire::types::SchemaScope::default(),
+        act_as: session.effective_act_as(),
     };
     let resp = client.upload_schema(&request).await?;
 

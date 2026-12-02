@@ -24,7 +24,7 @@ pub async fn run(
     let txn = session.effective_txn(explicit_txn);
 
     let request = ForgetRequest {
-        act_as: None,
+        act_as: session.effective_act_as(),
         memory_id: args.id.0.raw(),
         mode: args.mode.into_wire(),
         request_id: brain_db_sdk::new_id(),

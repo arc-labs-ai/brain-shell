@@ -15,6 +15,6 @@ pub use command::{
     PlanStrategyArg, ProfileCommand, ReasonArgs, RecallArgs, RelationCommand, RelationListArgs,
     SchemaCommand, SchemaGetArgs, SchemaListArgs, SchemaUploadArgs, SchemaValidateArgs,
     StatementCommand, StatementListArgs, StatementShowArgs, SubscribeArgs, TxnArgs, TxnCommand,
-    UnlinkArgs,
+    UnlinkArgs, UseArgs,
 };
 pub use tokenize::{tokenize_line, TokenizeError};
