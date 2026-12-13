@@ -742,6 +742,9 @@ impl PlanStrategyArg {
 
 #[derive(Debug, Args, Clone)]
 pub struct EncodeArgs {
+    /// Author of the memory.
+    #[arg(long)]
+    pub speaker: Option<String>,
     /// Memory text. Optional when `--from-file` or `--from-stdin`
     /// supplies the source.
     #[arg(value_name = "TEXT")]
@@ -765,19 +768,10 @@ pub struct EncodeArgs {
     /// Read memory text from stdin (shorthand for `--from-file -`).
     #[arg(long = "from-stdin", conflicts_with_all = ["text", "from_file"])]
     pub from_stdin: bool,
-    /// Wait for all pending background stages (extractor, auto_edge,
-    /// temporal_edge, …) to complete before returning. Bounded by the
-    /// shell's internal stages timeout (currently 10 s). Stages that
-    /// don't land in time are surfaced under a "timed out waiting for"
-    /// line so the operator sees the gap explicitly.
+    /// Wait up to 10 seconds for accepted writes through this write to become searchable.
     #[arg(long = "wait")]
     pub wait: bool,
-    /// After the encode response renders, open a filtered subscribe
-    /// stream for up to N milliseconds and amend the card with a
-    /// delta line listing the auto-edges the AutoEdgeWorker writes.
-    /// `0` (the default) keeps behaviour unchanged — the card prints
-    /// `auto · 0` and exits immediately. Useful values are 100–500 ms
-    /// (the worker cycles every 100 ms).
+    /// Watch for auto-derived edges for N milliseconds after the write is acknowledged.
     #[arg(long = "wait-auto-edges-ms", default_value_t = 0u32)]
     pub wait_auto_edges_ms: u32,
 }
@@ -968,11 +962,13 @@ pub struct SubscribeArgs {
     /// Repeatable: subscribe only to these memory kinds.
     #[arg(long = "kind", value_enum)]
     pub kind: Vec<KindArg>,
-    /// Resume from this LSN.
+    /// Resume after this journal cursor (GENERATION:POSITION).
+    #[arg(long, conflicts_with = "history")]
+    pub from_cursor: Option<String>,
+    /// Replay retained lifecycle history before following the live stream.
     #[arg(long)]
-    pub start_lsn: Option<u64>,
-    /// Collect exactly N events then exit. Required in v1 — live
-    /// streaming with Ctrl-C cancellation lands post-v1.
+    pub history: bool,
+    /// Collect up to N events then exit.
     #[arg(long)]
     pub collect: Option<usize>,
 }

@@ -40,10 +40,9 @@ pub fn for_error(err: &BrainError) -> u8 {
         // The byte stream desynchronized or the peer speaks a version we don't —
         // not retryable, and not the *server's* structured verdict; surface as
         // "something unexpected went wrong".
-        BrainError::Frame(_)
-        | BrainError::Cbor(_)
-        | BrainError::Protocol(_)
-        | BrainError::VersionMismatch { .. } => GENERIC,
+        BrainError::Frame(_) | BrainError::Cbor(_) | BrainError::Protocol(_) => GENERIC,
+        BrainError::InsecureTransport => USAGE,
+        BrainError::AdminPermissionRequired { .. } => AUTH,
 
         // A structured ERROR from the server — branch on its stable category.
         BrainError::Server { category, .. } => match category {
@@ -69,6 +68,7 @@ mod tests {
             category,
             message: "x".into(),
             retry_after_ms: None,
+            envelope: None,
             response: Box::new(ErrorResponse {
                 code,
                 category,
@@ -96,10 +96,9 @@ mod tests {
     fn protocol_family_is_generic() {
         assert_eq!(for_error(&BrainError::Protocol("desync".into())), GENERIC);
         assert_eq!(
-            for_error(&BrainError::VersionMismatch {
-                chosen: 9,
-                supported: vec![1]
-            }),
+            for_error(&BrainError::Cbor(
+                brain_db_sdk::wire::cbor::CborError::TrailingBytes
+            )),
             GENERIC
         );
     }

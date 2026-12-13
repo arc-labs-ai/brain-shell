@@ -8,7 +8,9 @@
 use std::io::{self, Write};
 
 use brain_db_sdk::wire::types::{
-    EventType, StageAuditStatus, StageExtractorPayload, StageKind, StagePayload, SubscriptionEvent,
+    EventType, LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
+    StageAuditStatus, StageExtractorPayload, StageKind, StagePayload, SubscriptionCursor,
+    SubscriptionEvent, SubscriptionJournalEvent,
 };
 use comfy_table::Cell;
 use serde_json::{json, Value};
@@ -26,7 +28,25 @@ use crate::render::{Render, RenderCtx};
 pub struct SubscriptionEventRendered(pub SubscriptionEvent);
 
 /// Optional batch wrapper. Renders a multi-row table.
-pub struct SubscriptionEventList(pub Vec<SubscriptionEvent>);
+pub struct SubscriptionEventList {
+    pub events: Vec<SubscriptionEvent>,
+    pub final_cursor: Option<SubscriptionCursor>,
+}
+
+pub fn cursor_text(cursor: SubscriptionCursor) -> String {
+    format!(
+        "{}:{}",
+        uuid::Uuid::from_bytes(cursor.generation),
+        cursor.position
+    )
+}
+
+pub fn cursor_json(cursor: SubscriptionCursor) -> Value {
+    json!({
+        "generation": uuid::Uuid::from_bytes(cursor.generation).to_string(),
+        "position": cursor.position,
+    })
+}
 
 impl Render for SubscriptionEventRendered {
     fn render_table(&self, ctx: &RenderCtx, w: &mut dyn Write) -> io::Result<()> {
@@ -45,14 +65,21 @@ impl Render for SubscriptionEventList {
     fn render_table(&self, ctx: &RenderCtx, w: &mut dyn Write) -> io::Result<()> {
         let mut table = build_table(ctx.policy);
         push_header(&mut table, ctx);
-        for e in &self.0 {
+        for e in &self.events {
             push_event_row(&mut table, ctx, e);
         }
-        writeln!(w, "{table}")
+        writeln!(w, "{table}")?;
+        if let Some(cursor) = self.final_cursor {
+            writeln!(w, "final cursor {}", cursor_text(cursor))?;
+        }
+        Ok(())
     }
 
     fn render_json(&self, _ctx: &RenderCtx) -> Value {
-        Value::Array(self.0.iter().map(event_to_json).collect())
+        json!({
+            "events": self.events.iter().map(event_to_json).collect::<Vec<_>>(),
+            "final_cursor": self.final_cursor.map(cursor_json),
+        })
     }
 }
 
@@ -70,6 +97,40 @@ fn push_header(table: &mut comfy_table::Table, ctx: &RenderCtx) {
 
 fn push_event_row(table: &mut comfy_table::Table, ctx: &RenderCtx, e: &SubscriptionEvent) {
     let (theme, policy) = (&ctx.theme, ctx.policy);
+    if let Some(journal) = e.journal.as_deref() {
+        let (lsn, kind, detail) = match journal {
+            SubscriptionJournalEvent::Lifecycle(event) => (
+                event.write_lsn.to_string(),
+                "Lifecycle",
+                format!(
+                    "cursor {} · member {} · attempt {} · {}",
+                    cursor_text(event.cursor),
+                    event.member,
+                    event.attempt,
+                    lifecycle_summary(event.state),
+                ),
+            ),
+            SubscriptionJournalEvent::Lagged(event) => (
+                String::new(),
+                "Lagged",
+                format!(
+                    "cursor {} · missed positions {}–{}",
+                    cursor_text(event.cursor),
+                    event.first_missed,
+                    event.last_missed,
+                ),
+            ),
+        };
+        table.add_row(vec![
+            Cell::new(lsn),
+            Cell::new(kind),
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(detail),
+        ]);
+        return;
+    }
     let text = if matches!(e.event_type, EventType::StageCompleted) {
         stage_completed_summary(e).unwrap_or_else(|| e.text.clone())
     } else {
@@ -86,6 +147,24 @@ fn push_event_row(table: &mut comfy_table::Table, ctx: &RenderCtx, e: &Subscript
 }
 
 fn event_to_json(e: &SubscriptionEvent) -> Value {
+    if let Some(journal) = e.journal.as_deref() {
+        return match journal {
+            SubscriptionJournalEvent::Lifecycle(event) => json!({
+                "event_type": "Lifecycle",
+                "cursor": cursor_json(event.cursor),
+                "write_lsn": event.write_lsn,
+                "member": event.member,
+                "attempt": event.attempt,
+                "lifecycle": event.state,
+            }),
+            SubscriptionJournalEvent::Lagged(event) => json!({
+                "event_type": "Lagged",
+                "cursor": cursor_json(event.cursor),
+                "first_missed": event.first_missed,
+                "last_missed": event.last_missed,
+            }),
+        };
+    }
     let mut out = json!({
         "lsn": e.lsn,
         "event_type": format!("{:?}", e.event_type),
@@ -140,6 +219,67 @@ fn event_to_json(e: &SubscriptionEvent) -> Value {
     out
 }
 
+fn lifecycle_summary(state: LifecycleState) -> String {
+    match state {
+        LifecycleState::Accepted => "accepted".into(),
+        LifecycleState::RepairStarted => "repair started".into(),
+        LifecycleState::Queued { obligation } => format!("queued {}", obligation_text(obligation)),
+        LifecycleState::Started { obligation } => {
+            format!("started {}", obligation_text(obligation))
+        }
+        LifecycleState::Retrying { obligation } => {
+            format!("retrying {}", obligation_text(obligation))
+        }
+        LifecycleState::Completed { obligation, count } => {
+            format!("completed {} · count {count}", obligation_text(obligation))
+        }
+        LifecycleState::Replaced {
+            obligation,
+            replacement,
+        } => {
+            format!(
+                "replaced {} with {}",
+                obligation_text(obligation),
+                obligation_text(replacement)
+            )
+        }
+        LifecycleState::Failed { stage, cause } => {
+            format!("failed at {} ({})", stage_label(stage), cause_label(cause))
+        }
+        LifecycleState::Settled => "settled".into(),
+    }
+}
+
+fn obligation_text(obligation: LifecycleObligation) -> String {
+    format!(
+        "{} · item {} · token {}",
+        stage_label(obligation.stage),
+        uuid::Uuid::from_bytes(obligation.item),
+        obligation.token,
+    )
+}
+
+pub fn stage_label(stage: LifecycleStage) -> &'static str {
+    match stage {
+        LifecycleStage::Extraction => "extraction",
+        LifecycleStage::EntityResolution => "entity resolution",
+        LifecycleStage::StatementIndexing => "statement indexing",
+        LifecycleStage::LexicalPublication => "lexical publication",
+        LifecycleStage::StatementVectors => "statement vectors",
+        LifecycleStage::AutoEdges => "auto edges",
+        LifecycleStage::TemporalEdges => "temporal edges",
+    }
+}
+
+pub fn cause_label(cause: LifecycleFailureCause) -> &'static str {
+    match cause {
+        LifecycleFailureCause::PermanentProviderFailure => "permanent provider failure",
+        LifecycleFailureCause::RetryExhausted => "retries exhausted",
+        LifecycleFailureCause::PublicationFailed => "publication failed",
+        LifecycleFailureCause::InvalidData => "invalid data",
+    }
+}
+
 /// Format a 16-byte id (memory id, entity id, relation id) as the
 /// canonical `0x` + 32-hex form used everywhere else in the JSON
 /// envelope. Mirrors `fmt_id` but takes raw bytes rather than the
@@ -188,7 +328,6 @@ fn stage_kind_str(k: StageKind) -> &'static str {
         StageKind::AutoEdge => "auto_edge",
         StageKind::TemporalEdge => "temporal_edge",
         StageKind::Extractor => "extractor",
-        StageKind::Hype => "hype",
     }
 }
 
@@ -207,7 +346,7 @@ mod tests {
     use crate::render::format::OutputFormat;
     use crate::render::theme::Theme;
     use crate::render::TermPolicy;
-    use brain_db_sdk::wire::types::{EventType, MemoryKindWire};
+    use brain_db_sdk::wire::types::{EventType, LaggedEvent, LifecycleEvent, MemoryKindWire};
 
     fn ctx() -> RenderCtx {
         RenderCtx {
@@ -232,6 +371,7 @@ mod tests {
             stage_kind: None,
             stage_outcome: None,
             stage_payload: None,
+            journal: None,
         }
     }
 
@@ -276,6 +416,7 @@ mod tests {
                 audit_status: StageAuditStatus::Succeeded,
                 error_message: String::new(),
             })),
+            journal: None,
         };
 
         let r = SubscriptionEventRendered(ev);
@@ -298,8 +439,91 @@ mod tests {
     }
 
     #[test]
+    fn settlement_subscription_renders_lag_cursor_and_terminal_failure() {
+        let generation = [0xAB; 16];
+        let cursor = SubscriptionCursor {
+            generation,
+            position: 9_007_199_254_740_993,
+        };
+        let final_cursor = SubscriptionCursor {
+            position: cursor.position + 2,
+            ..cursor
+        };
+        let output = SubscriptionEventList {
+            events: vec![
+                SubscriptionEvent {
+                    event_type: EventType::Lagged,
+                    journal: Some(Box::new(SubscriptionJournalEvent::Lagged(LaggedEvent {
+                        cursor,
+                        first_missed: cursor.position - 1,
+                        last_missed: cursor.position,
+                    }))),
+                    ..event("")
+                },
+                SubscriptionEvent {
+                    event_type: EventType::Lifecycle,
+                    journal: Some(Box::new(SubscriptionJournalEvent::Lifecycle(
+                        LifecycleEvent {
+                            cursor: final_cursor,
+                            write_lsn: 42,
+                            member: 2,
+                            attempt: 1,
+                            state: LifecycleState::Failed {
+                                stage: LifecycleStage::LexicalPublication,
+                                cause: LifecycleFailureCause::PublicationFailed,
+                            },
+                        },
+                    ))),
+                    ..event("")
+                },
+            ],
+            final_cursor: Some(final_cursor),
+        };
+        let mut ctx = ctx();
+        ctx.policy.width = 200;
+        let json = output.render_json(&ctx);
+        assert_eq!(
+            json["events"][0],
+            json!({
+                "event_type": "Lagged",
+                "cursor": {
+                    "generation": "abababab-abab-abab-abab-abababababab",
+                    "position": 9_007_199_254_740_993_u64,
+                },
+                "first_missed": 9_007_199_254_740_992_u64,
+                "last_missed": 9_007_199_254_740_993_u64,
+            })
+        );
+        assert_eq!(json["events"][1]["event_type"], "Lifecycle");
+        assert_eq!(
+            json["events"][1]["lifecycle"],
+            json!({ "state": "failed", "stage": 3, "cause": 2 })
+        );
+        assert_eq!(json["events"][1]["cursor"], json["final_cursor"]);
+        assert_eq!(
+            json["final_cursor"],
+            json!({
+                "generation": "abababab-abab-abab-abab-abababababab",
+                "position": 9_007_199_254_740_995_u64,
+            })
+        );
+
+        let mut buf = Vec::new();
+        output.render_table(&ctx, &mut buf).expect("render");
+        let table = String::from_utf8(buf).expect("utf8");
+        assert!(table.contains("missed positions 9007199254740992–9007199254740993"));
+        assert!(table.contains("failed at lexical publication (publication failed)"));
+        assert!(
+            table.ends_with("final cursor abababab-abab-abab-abab-abababababab:9007199254740995\n")
+        );
+    }
+
+    #[test]
     fn batch_renders_one_row_per_event() {
-        let r = SubscriptionEventList(vec![event("a"), event("b")]);
+        let r = SubscriptionEventList {
+            events: vec![event("a"), event("b")],
+            final_cursor: None,
+        };
         let mut buf = Vec::new();
         r.render_table(&ctx(), &mut buf).expect("render");
         let s = String::from_utf8(buf).expect("utf8");

@@ -8,7 +8,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{StatementGetRequest, StatementObjectWire};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::typed_graph::{id_to_string, kind_label, object_label, parse_wire_id};
 use crate::commands::Rendered;
@@ -23,12 +23,16 @@ pub async fn run(
 ) -> Result<Rendered, BrainError> {
     let statement_id = parse_wire_id(&args.id, "statement id")?;
     let resp = client
-        .get_statement(&StatementGetRequest {
-            act_as: session.effective_act_as(),
-            statement_id,
-            follow_supersession: false,
-        })
-        .await?;
+        .get_statement(
+            &StatementGetRequest {
+                act_as: session.effective_act_as(),
+                statement_id,
+                follow_supersession: false,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let s = resp.statement;
 
     let object = match &s.object {

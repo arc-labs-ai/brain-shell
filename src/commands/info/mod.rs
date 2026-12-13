@@ -23,7 +23,6 @@ pub fn collect(client: &BrainClient, session: &Session, profile: Option<&str>) -
     let features = &snapshot.server_features;
     let welcome = ServerWelcomeFields {
         server_id: snapshot.server_id.clone(),
-        wire_version: snapshot.chosen_version,
         // The SDK handshake snapshot doesn't carry a server wall clock;
         // surface 0 so the card renders the (epoch) row rather than
         // inventing a skew reading.

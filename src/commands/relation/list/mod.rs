@@ -10,7 +10,7 @@ use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
     ActAs, RelationListFromRequest, RelationListToRequest, RelationView, WireUuid,
 };
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::typed_graph::{id_to_string, parse_wire_id};
 use crate::commands::Rendered;
@@ -36,18 +36,45 @@ pub async fn run(
     let items: Vec<RelationView> = match (from, to) {
         (Some(from_entity), None) => {
             client
-                .list_relations_from(&from_request(from_entity, type_filter, args.limit, session.effective_act_as()))
+                .list_relations_from(
+                    &from_request(
+                        from_entity,
+                        type_filter,
+                        args.limit,
+                        session.effective_act_as(),
+                    ),
+                    &CallOptions::default(),
+                )
                 .await?
+                .value
         }
         (None, Some(to_entity)) => {
             client
-                .list_relations_to(&to_request(to_entity, type_filter, args.limit, session.effective_act_as()))
+                .list_relations_to(
+                    &to_request(
+                        to_entity,
+                        type_filter,
+                        args.limit,
+                        session.effective_act_as(),
+                    ),
+                    &CallOptions::default(),
+                )
                 .await?
+                .value
         }
         (Some(from_entity), Some(to_entity)) => {
             let all = client
-                .list_relations_from(&from_request(from_entity, type_filter, args.limit, session.effective_act_as()))
-                .await?;
+                .list_relations_from(
+                    &from_request(
+                        from_entity,
+                        type_filter,
+                        args.limit,
+                        session.effective_act_as(),
+                    ),
+                    &CallOptions::default(),
+                )
+                .await?
+                .value;
             all.into_iter()
                 .filter(|r| r.to_entity == to_entity)
                 .collect()
@@ -84,7 +111,12 @@ pub async fn run(
     }))
 }
 
-fn from_request(from_entity: WireUuid, type_filter: String, limit: u32, act_as: Option<ActAs>) -> RelationListFromRequest {
+fn from_request(
+    from_entity: WireUuid,
+    type_filter: String,
+    limit: u32,
+    act_as: Option<ActAs>,
+) -> RelationListFromRequest {
     RelationListFromRequest {
         act_as,
         from_entity,
@@ -98,7 +130,12 @@ fn from_request(from_entity: WireUuid, type_filter: String, limit: u32, act_as: 
     }
 }
 
-fn to_request(to_entity: WireUuid, type_filter: String, limit: u32, act_as: Option<ActAs>) -> RelationListToRequest {
+fn to_request(
+    to_entity: WireUuid,
+    type_filter: String,
+    limit: u32,
+    act_as: Option<ActAs>,
+) -> RelationListToRequest {
     RelationListToRequest {
         act_as,
         to_entity,

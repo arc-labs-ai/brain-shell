@@ -19,7 +19,7 @@ use crate::render::{Render, RenderCtx};
 /// Renderer for a single entity's full record.
 pub struct EntityCard {
     pub id: String,
-    pub canonical_name: String,
+    pub canonical_name: Option<String>,
     pub type_qname: String,
     pub aliases: Vec<String>,
     pub statements: Vec<StatementSummary>,
@@ -53,7 +53,11 @@ impl Render for EntityCard {
         let theme = &ctx.theme;
         let body_width = policy.width.saturating_sub(2);
 
-        let name = theme.paint(Token::Accent, &self.canonical_name, policy);
+        let name = theme.paint(
+            Token::Accent,
+            self.canonical_name.as_deref().unwrap_or("(unnamed)"),
+            policy,
+        );
         let qname = theme.paint(Token::Muted, &self.type_qname, policy);
         writeln!(w, "{name}  ({qname})")?;
         let id_painted = theme.paint(Token::EntityId, &self.id, policy);
@@ -174,7 +178,7 @@ mod tests {
     fn sample_card() -> EntityCard {
         EntityCard {
             id: "ent_a1b2".into(),
-            canonical_name: "Priya".into(),
+            canonical_name: Some("Priya".into()),
             type_qname: "Person".into(),
             aliases: vec!["P.".into()],
             statements: vec![StatementSummary {

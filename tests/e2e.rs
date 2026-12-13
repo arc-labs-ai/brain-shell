@@ -13,14 +13,16 @@ use brain_db_sdk::error::BrainError;
 use brain_db_sdk::retry::RetryPolicy;
 use brain_db_sdk::transport::{read_frame, write_frame};
 use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
+use brain_db_sdk::wire::envelope::ReceiptOutcome;
 use brain_db_sdk::wire::frame::{Frame, FLAG_EOS};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
     AuthOkPayload, AuthPayload, EncodeResponse, HelloPayload, MemoryKindWire, ServerFeatures,
-    SpacePermissions, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
-    SubscribeRequest, SubscriptionEvent, UnsubscribeResponse, WelcomePayload,
+    SpacePermissions, SpaceStatusResponse, StageKind, WelcomePayload,
 };
-use brain_db_sdk::{Auth, BrainClient, RecallBuilder};
+use brain_db_sdk::{
+    Auth, BrainClient, CallOptions, RecallBuilder, Receipt, ResponseEnvelope, ServerRequestId,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Read HELLO → write WELCOME, read AUTH → write AUTH_OK. Mirrors the handshake
@@ -32,7 +34,6 @@ async fn handshake(sock: &mut TcpStream) {
     let hello: HelloPayload = from_cbor_bytes(&hello_frame.payload).expect("decode hello");
     let welcome = WelcomePayload {
         server_id: "mock-brain".into(),
-        chosen_version: 1,
         connection_id: [0xAB; 16],
         capabilities: hello.capabilities,
         server_features: ServerFeatures {
@@ -49,6 +50,7 @@ async fn handshake(sock: &mut TcpStream) {
     let auth_ok = AuthOkPayload {
         // The server assigns the space id; the client no longer sends one.
         space_id: [0x11; 16],
+        space_name: None,
         bound_shard_id: 0,
         permissions: SpacePermissions {
             can_act_as: false,
@@ -58,6 +60,7 @@ async fn handshake(sock: &mut TcpStream) {
             can_reason: true,
             can_forget: true,
             can_admin: false,
+            can_resolve: false,
         },
         namespace: String::new(),
         server_time_unix_nanos: 1,
@@ -160,7 +163,10 @@ async fn server_drop_surfaces_a_dead_connection_error() {
         .await
         .expect("connect");
     let err = client
-        .recall(&RecallBuilder::new("anything").build())
+        .recall(
+            &RecallBuilder::new("anything").build(),
+            &CallOptions::default(),
+        )
         .await
         .expect_err("recall must fail when the server drops mid-request");
     // The shell's reconnect predicate must recognize this real drop — the SDK
@@ -173,14 +179,9 @@ async fn server_drop_surfaces_a_dead_connection_error() {
     let _ = server.await;
 }
 
-/// `encode --wait` must round-trip the full post-encode watch: subscribe
-/// replayed from the encode's LSN, collect the queued stage's completion
-/// event, and amend the rendered card with its outcome. This is the only
-/// place the SUBSCRIBE wiring (from_lsn, client-side memory match, early
-/// exit once all queued stages report) is exercised end-to-end.
+/// `encode --wait` renders searchability through the acknowledged write.
 #[tokio::test]
-async fn encode_wait_amends_card_with_stage_results() {
-    use brain_db_sdk::wire::opcode::Opcode;
+async fn encode_wait_amends_card_with_searchability() {
     use brain_shell::parser::{ColorMode, Command, HyperlinkMode, OutputFormatArg};
     use clap::Parser;
 
@@ -218,47 +219,34 @@ async fn encode_wait_amends_card_with_stage_results() {
             pending_stages: vec![StageKind::AutoEdge],
             has_active_schema: false,
         };
-        write_msg(&mut sock, Opcode::EncodeResp, enc.stream_id, &resp).await;
+        write_answer(&mut sock, Opcode::EncodeResp, &enc, &resp).await;
 
-        // 2. SUBSCRIBE → must replay from exactly lsn+1 (the race defense).
-        let sub = read_frame(&mut sock, &mut buf)
+        let status = read_frame(&mut sock, &mut buf)
             .await
-            .expect("subscribe req");
-        assert_eq!(
-            sub.opcode,
-            Opcode::SubscribeReq.as_u16(),
-            "expected SUBSCRIBE_REQ"
-        );
-        let sub_req: SubscribeRequest = from_cbor_bytes(&sub.payload).expect("decode subscribe");
-        assert_eq!(
-            sub_req.from_lsn,
-            Some(ENCODE_LSN + 1),
-            "watch must replay from the position right after the encode"
-        );
-
-        // Push the AutoEdge completion for our memory, then EOS the stream.
-        let mut event = stage_event(MEMORY_ID);
-        event.stage_kind = Some(StageKind::AutoEdge);
-        event.stage_outcome = Some(StageOutcome::Ok);
-        event.stage_payload = Some(StagePayload::AutoEdge(StageAutoEdgePayload {
-            edges_written: 2,
-        }));
-        write_msg(&mut sock, Opcode::SubscribeEvent, sub.stream_id, &event).await;
-
-        // 3. UNSUBSCRIBE → ack so the watcher's clean teardown completes.
-        let unsub = read_frame(&mut sock, &mut buf)
-            .await
-            .expect("unsubscribe req");
-        assert_eq!(
-            unsub.opcode,
-            Opcode::UnsubscribeReq.as_u16(),
-            "expected UNSUBSCRIBE_REQ"
-        );
-        let ack = UnsubscribeResponse {
-            target_stream_id: sub.stream_id,
-            final_lsn: ENCODE_LSN + 1,
-        };
-        write_msg(&mut sock, Opcode::UnsubscribeResp, unsub.stream_id, &ack).await;
+            .expect("status request");
+        assert_eq!(status.opcode, Opcode::SpaceStatusReq.as_u16());
+        write_answer(
+            &mut sock,
+            Opcode::SpaceStatusResp,
+            &status,
+            &SpaceStatusResponse {
+                accepted_write_lsn: ENCODE_LSN + 1,
+                settled_through_lsn: ENCODE_LSN,
+                settled: false,
+                extraction_pending: 1,
+                entity_resolution_pending: 0,
+                statement_indexing_pending: 0,
+                lexical_publication_pending: 0,
+                statement_vectors_queued: 0,
+                statement_vectors_in_flight: 0,
+                auto_edges_pending: 0,
+                temporal_edges_pending: 0,
+                failed_writes: 0,
+                first_failure: None,
+                latest_failure: None,
+            },
+        )
+        .await;
 
         // Hold the socket open until the client closes.
         let _ = read_frame(&mut sock, &mut buf).await;
@@ -285,7 +273,7 @@ async fn encode_wait_amends_card_with_stage_results() {
     // (otherwise `server.await` below would deadlock on an idle socket).
     drop(client);
 
-    // Render the card and confirm the stage amendment landed.
+    // Render the card and confirm the searchability amendment landed.
     let ctx = brain_shell::commands::render_ctx(
         OutputFormatArg::Table,
         ColorMode::Never,
@@ -296,33 +284,51 @@ async fn encode_wait_amends_card_with_stage_results() {
     let text = String::from_utf8(out).expect("utf8");
 
     assert!(
-        text.contains("waited") && text.contains("background stages"),
-        "missing wait header: {text}"
-    );
-    assert!(
-        text.contains("auto_edge") && text.contains("2 SimilarTo edges written"),
-        "missing the collected stage outcome: {text}"
+        text.contains("searchable through write 99"),
+        "missing searchability outcome: {text}"
     );
 
-    let _ = server.await;
+    server.await.expect("mock server");
 }
 
-/// A bare `SUBSCRIBE_EVENT` skeleton for `memory_id`; callers set the
-/// stage fields they care about.
-fn stage_event(memory_id: u128) -> SubscriptionEvent {
-    SubscriptionEvent {
-        event_type: brain_db_sdk::wire::types::EventType::StageCompleted,
-        memory_id,
-        session_id: 0,
-        text: String::new(),
-        kind: MemoryKindWire::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: 0,
-        lsn: 100,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
-    }
+async fn write_answer<T: serde::Serialize>(
+    sock: &mut TcpStream,
+    op: Opcode,
+    request: &Frame,
+    body: &T,
+) {
+    let server_request_id = ServerRequestId(1);
+    let mut payload = to_cbor_bytes(&ResponseEnvelope {
+        server_request_id,
+        receipt: Receipt {
+            op: request.opcode,
+            namespace: None,
+            space: None,
+            server_request_id,
+            replayed: false,
+            stages_us: Default::default(),
+            total_us: 0,
+            memories_read: None,
+            memories_written: None,
+            rows_scanned: None,
+            bytes_read: None,
+            bytes_written: None,
+            provider_calls: None,
+            embed_tokens: None,
+            cache_hits: None,
+            cache_misses: None,
+            provider_usage: Vec::new(),
+            schema_version: None,
+            schema_decl: None,
+            outcome: ReceiptOutcome::Ok,
+        },
+        trace_id: None,
+    });
+    payload.extend(to_cbor_bytes(body));
+    write_frame(
+        sock,
+        &Frame::new(op.as_u16(), FLAG_EOS, request.stream_id, payload),
+    )
+    .await
+    .expect("write answer");
 }

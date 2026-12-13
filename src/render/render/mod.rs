@@ -47,7 +47,7 @@ pub use plan::PlanSteps;
 pub use reason::ReasonSteps;
 pub use relation_card::{EntityRef, RelationCard};
 pub use statement_card::{ObjectRef, StatementCard};
-pub use subscribe::{SubscriptionEventList, SubscriptionEventRendered};
+pub use subscribe::{cursor_json, cursor_text, SubscriptionEventList, SubscriptionEventRendered};
 pub use txn::{TxnAbortRendered, TxnBeginRendered, TxnCommitRendered};
 
 use brain_db_sdk::wire::types::{EdgeKindWire, MemoryKindWire};

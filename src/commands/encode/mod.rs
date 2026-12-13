@@ -6,23 +6,19 @@
 //!   * `--from-stdin` (shortcut for `--from-file -`).
 //!   * positional `TEXT`.
 //!
-//! `--wait` blocks after the ENCODE ack until every background stage the
-//! write queued (auto_edge, temporal_edge, extractor) reports back, then
-//! amends the card with one line per stage. `--wait-auto-edges-ms N`
-//! additionally lists the individual auto-edges the AutoEdgeWorker lands
-//! in an N-millisecond window. Both observe the server's SUBSCRIBE push
-//! stream, replayed from the encode's LSN so a stage that finishes in the
-//! gap between ack and subscribe isn't missed.
+//! `--wait` waits for searchability through the accepted write watermark.
+//! `--wait-auto-edges-ms` observes individual auto-derived edges.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::error::BrainError;
+use brain_db_sdk::error::{BrainError, WaitSettledError};
+use brain_db_sdk::transport::BrainStream;
 use brain_db_sdk::wire::types::{
-    ActAs, EdgeKindWire, EncodeRequest, EncodeResponse, EventType, StageAuditStatus, StageKind,
-    StageOutcome, StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
+    EdgeKindWire, EncodeRequest, EncodeResponse, EventType, SpaceStatusRequest, StageAuditStatus,
+    StageKind, StageOutcome, StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
 };
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions, Subscription};
 use uuid::Uuid;
 
 use crate::core::{MemoryId, RequestId};
@@ -33,20 +29,11 @@ use crate::render::{
 };
 use crate::session::Session;
 
-use super::Rendered;
+use super::{subscribe::subscription_space, Rendered};
 
-/// Upper bound on how long `--wait` blocks for the queued stages. The
-/// background workers cycle on the order of 100 ms; 10 s is generous
-/// headroom for the extractor (which may call an LLM) while still
-/// guaranteeing the command returns. Stages that miss it render under a
-/// "timed out waiting for" line rather than hanging.
-const STAGES_TIMEOUT: Duration = Duration::from_secs(10);
+const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Send an `ENCODE`. Inherits the shell's active txn + sticky session
-/// when the caller didn't override them. Pushes the resulting memory id
-/// onto the recent-id list. When `--wait*` is set and the write actually
-/// hit the log, blocks on the SUBSCRIBE stream to amend the card with
-/// background-stage outcomes.
+/// Send an ENCODE using the shell's active transaction and sticky session.
 pub async fn run(
     client: &BrainClient,
     session: &mut Session,
@@ -63,46 +50,133 @@ pub async fn run(
     let session_id = session.effective_session(args.session);
 
     // Memory kind, salience, edges, and near-duplicate consolidation are all
-    // decided server-side — the client supplies only the text and routing
-    // metadata. There is no client knob for any of them.
+    // decided server-side.
     let request = EncodeRequest {
+        speaker: args.speaker,
         act_as: session.effective_act_as(),
         wait: Default::default(),
         allow_duplicates: false,
         text: text.clone(),
         session_id,
-        request_id: request_id.map(RequestId::to_bytes).unwrap_or_else(new_id),
         txn_id: txn,
         occurred_at_unix_nanos: None,
     };
 
-    let resp: EncodeResponse = client.encode(&request).await?;
+    let options = match request_id {
+        Some(id) => CallOptions {
+            idempotency_key: Some(id.to_bytes()),
+            ..CallOptions::default()
+        },
+        None => CallOptions::for_retry(),
+    };
+    let stream_options = CallOptions::default();
+    let auto_edge_window = (args.wait_auto_edges_ms > 0 && txn.is_none())
+        .then(|| Duration::from_millis(u64::from(args.wait_auto_edges_ms)));
+    let mut subscription = if auto_edge_window.is_some() {
+        let subscribe = SubscribeRequest {
+            act_as: request.act_as.clone(),
+            filter: SubscriptionFilter {
+                memory_ids: None,
+                session_filter: Some(vec![session_id]),
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![subscription_space(
+                    request.act_as.as_ref(),
+                    client.space_id(),
+                )]),
+            },
+            include_history: false,
+            from_cursor: None,
+            max_inflight: 64,
+        };
+        match client.subscribe(&subscribe, &stream_options).await {
+            Ok(answer) => Some(answer.value),
+            Err(error) => {
+                eprintln!("note: could not open the auto-edge stream: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let resp = match client.encode(&request, &options).await {
+        Ok(answer) => answer.value,
+        Err(error) => {
+            if let Some(stream) = subscription.as_mut() {
+                if let Err(close_error) = stream.unsubscribe(&stream_options).await {
+                    eprintln!("note: could not close the auto-edge stream: {close_error}");
+                }
+            }
+            return Err(error);
+        }
+    };
     session.push_recent_id(MemoryId::from_raw(resp.memory_id));
 
-    let auto_edge_window = (args.wait_auto_edges_ms > 0)
-        .then(|| Duration::from_millis(u64::from(args.wait_auto_edges_ms)));
     let mut rendered = EncodeRendered::new(resp.clone()).with_source(text);
-
-    if args.wait || auto_edge_window.is_some() {
+    if args.wait || args.wait_auto_edges_ms > 0 {
         match watch_plan(&resp) {
             WatchPlan::Skip(reason) => {
+                if let Some(mut stream) = subscription {
+                    stream.unsubscribe(&stream_options).await?;
+                }
                 eprintln!("note: --wait* has nothing to observe — {reason}.");
             }
             WatchPlan::Watch => {
-                let (stages, auto_edges) =
-                    watch_after_encode(
-                        client,
-                        &resp,
-                        args.wait,
-                        auto_edge_window,
-                        session.effective_act_as(),
-                    )
-                    .await;
-                if let Some(stages) = stages {
-                    rendered = rendered.with_stage_results(stages);
+                let status_request = SpaceStatusRequest {
+                    act_as: request.act_as,
+                };
+                let status = async {
+                    if args.wait {
+                        Some(
+                            client
+                                .wait_settled(
+                                    &status_request,
+                                    &stream_options,
+                                    SETTLEMENT_TIMEOUT,
+                                    Some(resp.lsn),
+                                )
+                                .await
+                                .map(|answer| answer.value),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let edges = async {
+                    match (subscription, auto_edge_window) {
+                        (Some(stream), Some(window)) => {
+                            watch_auto_edges(stream, &resp, window, &stream_options)
+                                .await
+                                .map(Some)
+                        }
+                        _ => Ok(None),
+                    }
+                };
+                let started = Instant::now();
+                let ((settlement, settlement_ms), edge_progress) = tokio::join!(
+                    async {
+                        let result = status.await;
+                        (result, elapsed_ms(started))
+                    },
+                    edges,
+                );
+                if let Some(result) = settlement {
+                    let result = match result {
+                        Err(WaitSettledError::Request(error)) => return Err(error),
+                        result => result,
+                    };
+                    rendered = rendered.with_settlement(settlement_ms, result);
                 }
-                if let Some(auto_edges) = auto_edges {
-                    rendered = rendered.with_auto_edges_delta(auto_edges);
+                match edge_progress {
+                    Ok(Some((stages, auto_edges))) => {
+                        if !stages.results.is_empty() {
+                            rendered = rendered.with_stage_results(stages);
+                        }
+                        rendered = rendered.with_auto_edges_delta(auto_edges);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("note: auto-edge observation failed: {error}"),
                 }
             }
         }
@@ -130,138 +204,56 @@ fn watch_plan(resp: &EncodeResponse) -> WatchPlan {
     }
 }
 
-/// Observe the SUBSCRIBE stream after an encode and collect the requested
-/// deltas. Returns `(stage_results, auto_edges)`; either is `None` when
-/// the corresponding flag wasn't set.
-///
-/// The subscription replays from `resp.lsn + 1` (the position right after
-/// the encode) so stages that completed in the gap between the ack and
-/// this subscribe are still delivered. Events are matched to this memory
-/// client-side because the wire filter has no per-memory selector.
-async fn watch_after_encode(
-    client: &BrainClient,
+/// Observe live diagnostics for the acknowledged memory during the edge window.
+async fn watch_auto_edges(
+    mut subscription: Subscription<BrainStream>,
     resp: &EncodeResponse,
-    wait_stages: bool,
-    auto_edge_window: Option<Duration>,
-    act_as: Option<ActAs>,
-) -> (Option<StageResultsDelta>, Option<AutoEdgesDelta>) {
-    let pending = &resp.pending_stages;
-
-    // Nothing queued and no edge window: build an empty (but honest)
-    // stage delta without opening a stream.
-    if wait_stages && pending.is_empty() && auto_edge_window.is_none() {
-        return (
-            Some(StageResultsDelta {
-                elapsed_ms: 0,
-                results: Vec::new(),
-                timed_out: Vec::new(),
-            }),
-            None,
-        );
-    }
-
-    let request = SubscribeRequest {
-        act_as,
-        filter: SubscriptionFilter {
-            memory_ids: None,
-            session_filter: Some(vec![resp.session_id]),
-            kinds: None,
-            similar_to: None,
-            // Nil space is the anonymous/test path; a Some([nil]) filter
-            // would exclude everything, so leave it open in that case.
-            spaces: (resp.space_id != [0u8; 16]).then(|| vec![resp.space_id]),
-        },
-        include_history: true,
-        from_lsn: Some(resp.lsn.saturating_add(1)),
-        max_inflight: 0,
-    };
-
-    let mut subscription = match client.subscribe(&request).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("note: --wait* could not open the event stream: {e}");
-            return (None, None);
-        }
-    };
-
-    let deadline = {
-        let stages = if wait_stages {
-            STAGES_TIMEOUT
-        } else {
-            Duration::ZERO
-        };
-        stages.max(auto_edge_window.unwrap_or(Duration::ZERO))
-    };
-
+    window: Duration,
+    options: &CallOptions,
+) -> Result<(StageResultsDelta, AutoEdgesDelta), BrainError> {
     let started = Instant::now();
-    let mut results: Vec<StageResult> = Vec::new();
-    let mut seen_stages: Vec<StageKind> = Vec::new();
-    let mut auto_edges: Vec<AutoEdgeSummary> = Vec::new();
-
+    let mut results = Vec::new();
+    let mut seen_stages = Vec::new();
+    let mut edges = Vec::new();
     loop {
-        // Early exit: all queued stages reported and we aren't also
-        // holding the stream open for the auto-edge window.
-        if wait_stages
-            && auto_edge_window.is_none()
-            && pending.iter().all(|s| seen_stages.contains(s))
-        {
-            break;
-        }
-        let remaining = deadline.saturating_sub(started.elapsed());
+        let remaining = window.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, subscription.next()).await {
-            Ok(Some(Ok(event))) => {
-                if event.memory_id != resp.memory_id {
-                    continue;
-                }
-                if wait_stages {
-                    if let Some(res) = stage_result_from_event(&event) {
-                        if let Some(kind) = stage_kind_of(&event) {
-                            if !seen_stages.contains(&kind) {
-                                seen_stages.push(kind);
-                                results.push(res);
-                            }
+            Ok(Some(Ok(event))) if event.memory_id == resp.memory_id => {
+                if let Some(kind) = stage_kind_of(&event) {
+                    if !seen_stages.contains(&kind) {
+                        if let Some(result) = stage_result_from_event(&event) {
+                            results.push(result);
+                            seen_stages.push(kind);
                         }
                     }
                 }
-                if auto_edge_window.is_some() {
-                    if let Some(edge) = auto_edge_from_event(&event) {
-                        auto_edges.push(edge);
-                    }
+                if let Some(edge) = auto_edge_from_event(&event) {
+                    edges.push(edge);
                 }
             }
-            // Stream error or close: stop and report what we have.
-            Ok(Some(Err(_)) | None) => break,
-            // Deadline reached.
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(error))) => return Err(error),
+            Ok(None) => return Err(BrainError::Protocol("auto-edge stream closed early".into())),
             Err(_) => break,
         }
     }
-
-    let _ = subscription.unsubscribe().await;
-    drop(subscription);
-
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let stage_delta = wait_stages.then(|| {
-        let timed_out = pending
-            .iter()
-            .filter(|s| !seen_stages.contains(s))
-            .map(|s| label_for_kind(*s))
-            .collect();
+    subscription.unsubscribe(options).await?;
+    let elapsed_ms = elapsed_ms(started);
+    Ok((
         StageResultsDelta {
             elapsed_ms,
             results,
-            timed_out,
-        }
-    });
-    let auto_delta = auto_edge_window.map(|_| AutoEdgesDelta {
-        elapsed_ms,
-        edges: auto_edges,
-    });
+            timed_out: Vec::new(),
+        },
+        AutoEdgesDelta { elapsed_ms, edges },
+    ))
+}
 
-    (stage_delta, auto_delta)
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The `StageKind` a `StageCompleted` event carries, or `None` if the
@@ -293,11 +285,6 @@ fn stage_summary(event: &SubscriptionEvent, outcome: StageOutcomeLabel) -> Strin
     match &event.stage_payload {
         Some(StagePayload::AutoEdge(p)) => edge_summary(p.edges_written, "SimilarTo"),
         Some(StagePayload::TemporalEdge(p)) => edge_summary(p.edges_written, "FollowedBy"),
-        Some(StagePayload::Hype(p)) => format!(
-            "{} {}",
-            p.questions_written,
-            plural(p.questions_written, "question", "questions"),
-        ),
         Some(StagePayload::Extractor(p)) => {
             let base = format!(
                 "{} {}, {} {}, {} {} · {}",
@@ -362,7 +349,6 @@ fn label_for_kind(kind: StageKind) -> StageKindLabel {
         StageKind::AutoEdge => StageKindLabel::AutoEdge,
         StageKind::TemporalEdge => StageKindLabel::TemporalEdge,
         StageKind::Extractor => StageKindLabel::Extractor,
-        StageKind::Hype => StageKindLabel::Hype,
     }
 }
 
@@ -372,7 +358,6 @@ fn outcome_label(outcome: StageOutcome) -> StageOutcomeLabel {
         StageOutcome::Ok => StageOutcomeLabel::Ok,
         StageOutcome::Empty => StageOutcomeLabel::Empty,
         StageOutcome::Failed => StageOutcomeLabel::Failed,
-        StageOutcome::Unknown => StageOutcomeLabel::Failed,
     }
 }
 
@@ -451,11 +436,6 @@ fn parse_request_id(arg: Option<&str>) -> Result<Option<RequestId>, BrainError> 
     let uuid = Uuid::parse_str(s.trim())
         .map_err(|e| client_side(format!("bad --request-id `{s}`: {e}")))?;
     Ok(Some(RequestId(uuid)))
-}
-
-/// Mint a fresh 16-byte request id when the caller didn't supply one.
-fn new_id() -> [u8; 16] {
-    brain_db_sdk::new_id()
 }
 
 /// Wrap a shell-side validation failure as a `BrainError` the dispatch

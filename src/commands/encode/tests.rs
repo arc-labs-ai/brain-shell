@@ -18,6 +18,7 @@ fn base_event(event_type: EventType, memory_id: u128) -> SubscriptionEvent {
         stage_kind: None,
         stage_outcome: None,
         stage_payload: None,
+        journal: None,
     }
 }
 

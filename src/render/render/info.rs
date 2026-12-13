@@ -17,7 +17,7 @@ use crate::render::theme::Token;
 use crate::render::{Render, RenderCtx};
 
 /// Width of the leading label column inside each section. Sized so
-/// the longest label (`sticky_session`, `wire_version`, `connected_at`)
+/// the longest label (`sticky_session`, `connected_at`)
 /// still leaves a comfortable gap before the value column.
 const LABEL_WIDTH: usize = 16;
 
@@ -48,7 +48,6 @@ pub struct ServerInfo {
 #[derive(Debug, Clone)]
 pub struct ServerWelcomeFields {
     pub server_id: String,
-    pub wire_version: u8,
     pub server_time_unix_nanos: u64,
     pub bound_shard: u16,
     pub streaming: bool,
@@ -104,13 +103,6 @@ impl Render for InfoCard {
         match &self.server.welcome {
             Some(welcome) => {
                 write_row(w, theme, policy, "server_id", &welcome.server_id)?;
-                write_row(
-                    w,
-                    theme,
-                    policy,
-                    "wire_version",
-                    &welcome.wire_version.to_string(),
-                )?;
                 // Raw nanos stay primary; bracketed RFC3339 + relative
                 // age land alongside. The "server clock" note flags that
                 // this is the server's wall clock — useful when an
@@ -211,7 +203,6 @@ impl Render for InfoCard {
                 "address": self.server.address,
                 "welcome": self.server.welcome.as_ref().map(|w| json!({
                     "server_id": w.server_id,
-                    "wire_version": w.wire_version,
                     "server_time_unix_nanos": w.server_time_unix_nanos,
                     "bound_shard": w.bound_shard,
                     "capabilities": {
@@ -332,7 +323,6 @@ mod tests {
         let mut card = baseline();
         card.server.welcome = Some(ServerWelcomeFields {
             server_id: "brain-server/1.0.0".into(),
-            wire_version: 2,
             server_time_unix_nanos: 1_700_000_000_000_000_000,
             bound_shard: 2,
             streaming: true,
@@ -342,7 +332,6 @@ mod tests {
         card.connection.authenticated = true;
         let out = render(&card, OutputFormat::Table);
         assert!(out.contains("brain-server/1.0.0"));
-        assert!(out.contains("wire_version"));
         assert!(out.contains("bound_shard"));
         assert!(out.contains("streaming"));
         assert!(out.contains("authenticated"));

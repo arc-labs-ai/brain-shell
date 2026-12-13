@@ -142,7 +142,9 @@ impl Session {
     }
 
     #[must_use]
-    pub fn effective_act_as(&self) -> Option<ActAs> { self.act_as.clone() }
+    pub fn effective_act_as(&self) -> Option<ActAs> {
+        self.act_as.clone()
+    }
 
     /// Read-only snapshot of the recent-id ring. Used by tests and
     /// formatter code that wants a `Vec` without holding the mutex.
@@ -218,7 +220,12 @@ mod tests {
     fn effective_act_as_carries_the_session_default_and_clear_restores_none() {
         let mut s = Session::new(addr(), OutputFormatArg::Table);
         assert!(s.effective_act_as().is_none());
-        s.act_as = Some(ActAs { namespace: "acme".into(), space: "user-7".into(), grant: 0 });
+        s.act_as = Some(ActAs {
+            namespace: "acme".into(),
+            space: "user-7".into(),
+            subject: String::new(),
+            grant: 0,
+        });
         assert_eq!(s.effective_act_as().unwrap().space, "user-7");
         s.act_as = None;
         assert!(s.effective_act_as().is_none());

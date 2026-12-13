@@ -7,7 +7,7 @@
 //! render those rows so the operator can fix the source and retry.
 
 use brain_db_sdk::wire::types::SchemaUploadRequest;
-use brain_db_sdk::{new_id, BrainClient, BrainError};
+use brain_db_sdk::{BrainClient, BrainError, CallOptions};
 
 use crate::commands::Rendered;
 use crate::parser::SchemaUploadArgs;
@@ -23,13 +23,13 @@ pub async fn run(
     let request = SchemaUploadRequest {
         schema_document: source,
         dry_run: false,
-        allow_breaking: false,
-        request_id: new_id(),
-
         scope: brain_db_sdk::wire::types::SchemaScope::default(),
         act_as: session.effective_act_as(),
     };
-    let resp = client.upload_schema(&request).await?;
+    let resp = client
+        .upload_schema(&request, &CallOptions::for_retry())
+        .await?
+        .value;
 
     // A non-empty issue list means the server rejected the upload —
     // surface every diagnostic so the operator can fix the source.

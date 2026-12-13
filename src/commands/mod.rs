@@ -133,6 +133,7 @@ mod tests {
             category: ErrorCategoryWire::Validation,
             message: "invalid argument".into(),
             retry_after_ms: None,
+            envelope: None,
             response: Box::new(response),
         };
         let card = brain_error_to_renderable(&err);
@@ -149,6 +150,7 @@ mod tests {
             category: ErrorCategoryWire::NotFound,
             message: "no such memory".into(),
             retry_after_ms: None,
+            envelope: None,
             response: Box::new(ErrorResponse {
                 code,
                 category: ErrorCategoryWire::NotFound,
@@ -171,6 +173,7 @@ mod tests {
             category: ErrorCategoryWire::ResourceExhausted,
             message: "slow down".into(),
             retry_after_ms: Some(250),
+            envelope: None,
             response: Box::new(ErrorResponse {
                 code,
                 category: ErrorCategoryWire::ResourceExhausted,

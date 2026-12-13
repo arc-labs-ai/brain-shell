@@ -86,7 +86,6 @@ fn fmt_plan_status_json(s: PlanStatus) -> Value {
             PlanStatus::BudgetExhausted => "BudgetExhausted",
             PlanStatus::NoPathFound => "NoPathFound",
             PlanStatus::Cancelled => "Cancelled",
-            PlanStatus::Unknown => "Unknown",
         }
         .to_owned(),
     )
@@ -113,7 +112,6 @@ fn plan_status_footer(status: Option<PlanStatus>, n_steps: usize) -> Option<Stri
             Some("(BudgetExhausted — try a larger --max-steps or --max-wall-time-ms)".to_owned())
         }
         PlanStatus::Cancelled => Some("(Cancelled)".to_owned()),
-        PlanStatus::Unknown => None,
     }
 }
 

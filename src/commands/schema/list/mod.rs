@@ -3,7 +3,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::SchemaListRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::Rendered;
 use crate::parser::SchemaListArgs;
@@ -17,13 +17,17 @@ pub async fn run(
 ) -> Result<Rendered, BrainError> {
     let namespace = args.namespace.clone();
     let items = client
-        .list_schemas(&SchemaListRequest {
-            namespace: namespace.clone(),
-            limit: 0,
-            cursor: Vec::new(),
-            act_as: session.effective_act_as(),
-        })
-        .await?;
+        .list_schemas(
+            &SchemaListRequest {
+                namespace: namespace.clone(),
+                limit: 0,
+                cursor: Vec::new(),
+                act_as: session.effective_act_as(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let rows: Vec<Vec<String>> = items
         .iter()
@@ -31,19 +35,13 @@ pub async fn run(
             vec![
                 namespace.clone(),
                 e.schema_version.to_string(),
-                e.validator_version.to_string(),
                 if e.has_source_text { "yes" } else { "no" }.into(),
             ]
         })
         .collect();
 
     Ok(Box::new(AdHocTable {
-        headers: vec![
-            "namespace".into(),
-            "version".into(),
-            "validator".into(),
-            "has_source".into(),
-        ],
+        headers: vec!["namespace".into(), "version".into(), "has_source".into()],
         rows,
     }))
 }

@@ -105,19 +105,30 @@ impl Render for RecallResults {
             if !r.contributing_retrievers.is_empty() {
                 meta.push(format!("retrievers={}", r.contributing_retrievers.len()));
             }
+            if let Some(speaker) = &r.speaker {
+                meta.push(format!("speaker={speaker}"));
+            }
             writeln!(w, "#{}  {}", idx + 1, meta.join("  "))?;
-            if r.text.is_empty() {
+            for member in &r.exchange {
+                let marker = if member.matched { "[matched] " } else { "" };
+                let id = fmt_short_id(member.memory_id);
+                let speaker = member.speaker.as_deref().unwrap_or_default();
+                let separator = if speaker.is_empty() { "" } else { ": " };
+                let prefix_width = marker.len() + id.len() + speaker.len() + separator.len();
+                let max = policy.width.saturating_sub(6 + prefix_width);
+                writeln!(
+                    w,
+                    "    {marker}{id}  {speaker}{separator}{}",
+                    middle_truncate(&member.text, max)
+                )?;
+            }
+            if r.exchange.iter().all(|member| member.text.is_empty()) {
                 let hint = theme.paint(
                     Token::Muted,
                     "(text not fetched — re-run with --include-text)",
                     policy,
                 );
                 writeln!(w, "    {hint}")?;
-            } else {
-                // Reserve indent + margin so long memory text wraps cleanly
-                // to the detected terminal width.
-                let max = policy.width.saturating_sub(6);
-                writeln!(w, "    {}", middle_truncate(&r.text, max))?;
             }
             // Per-hit outgoing edge list — only when --include-edges
             // populated `r.edges`. `Some(vec![])` means "we asked, got
@@ -150,7 +161,13 @@ impl Render for RecallResults {
                     let names: Vec<String> = graph
                         .entities
                         .iter()
-                        .map(|e| format!("{} ({})", e.name, e.type_qname))
+                        .map(|e| {
+                            format!(
+                                "{} ({})",
+                                e.name.as_deref().unwrap_or("(unnamed)"),
+                                e.type_qname
+                            )
+                        })
                         .collect();
                     writeln!(w, "{label} {}", names.join(" · "))?;
                 }
@@ -162,7 +179,10 @@ impl Render for RecallResults {
                         writeln!(
                             w,
                             "      {arrow} {} {} {} [{:.2}]",
-                            s.subject_name, s.predicate, s.object_label, s.confidence,
+                            s.subject_name.as_deref().unwrap_or("(unnamed)"),
+                            s.predicate,
+                            s.object_label.as_deref().unwrap_or("(unnamed)"),
+                            s.confidence,
                         )?;
                     }
                 }
@@ -174,7 +194,10 @@ impl Render for RecallResults {
                         writeln!(
                             w,
                             "      {} --{}{} {}",
-                            rel.from_name, rel.predicate, arrow, rel.to_name,
+                            rel.from_name.as_deref().unwrap_or("(unnamed)"),
+                            rel.predicate,
+                            arrow,
+                            rel.to_name.as_deref().unwrap_or("(unnamed)"),
                         )?;
                     }
                 }
@@ -276,6 +299,15 @@ impl Render for RecallResults {
                     "fused_score": r.fused_score,
                     "rerank_score": r.rerank_score,
                     "text": r.text,
+                    "speaker": r.speaker,
+                    "exchange": r.exchange.iter().map(|member| json!({
+                        "memory_id": fmt_id(member.memory_id),
+                        "text": member.text,
+                        "occurred_at_unix_nanos": member.occurred_at_unix_nanos,
+                        "created_at_unix_nanos": member.created_at_unix_nanos,
+                        "speaker": member.speaker,
+                        "matched": member.matched,
+                    })).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -299,8 +331,18 @@ mod tests {
 
     fn make_hit(text: &str, score: f32) -> MemoryResult {
         MemoryResult {
+            speaker: None,
             memory_id: pack_memory_id(2, 17, 1),
             text: text.into(),
+            matched_statements: Vec::new(),
+            exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+                memory_id: pack_memory_id(2, 17, 1),
+                text: text.into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 1,
+                speaker: None,
+                matched: true,
+            }],
             similarity_score: score,
             confidence: score,
             salience: 0.5,
@@ -343,7 +385,19 @@ mod tests {
 
     #[test]
     fn renders_single_hit() {
-        let r = RecallResults(vec![make_hit("the quick brown fox", 0.91)]);
+        let mut hit = make_hit("the quick brown fox", 0.91);
+        hit.exchange.insert(
+            0,
+            brain_db_sdk::wire::types::ExchangeMember {
+                memory_id: pack_memory_id(2, 16, 1),
+                text: "earlier turn".into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
+                speaker: None,
+                matched: false,
+            },
+        );
+        let r = RecallResults(vec![hit]);
         let mut buf = Vec::new();
         r.render_table(&ctx(), &mut buf).unwrap();
         let s = String::from_utf8(buf).unwrap();
@@ -355,7 +409,13 @@ mod tests {
         // RRF-only hit (no rerank score) → RRF-only header, no rr=.
         assert!(s.contains("RRF-only"), "expected RRF-only header: {s}");
         assert!(!s.contains("rr="), "RRF-only hit should not show rr=: {s}");
-        assert!(s.contains("the quick brown fox"));
+        let earlier = s
+            .find("s2/m16/v1  earlier turn")
+            .expect("earlier source turn");
+        let matched = s
+            .find("[matched] s2/m17/v1  the quick brown fox")
+            .expect("matched source turn");
+        assert!(earlier < matched);
         assert!(s.contains("1 results"));
     }
 

@@ -13,7 +13,7 @@ use brain_db_sdk::wire::types::{
     RelationListFromRequest, RelationListToRequest, RelationView, ResolutionOutcomeWire,
     StatementListRequest,
 };
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::entity::resolve;
 use crate::commands::typed_graph::{id_to_string, kind_label, object_label, parse_wire_id};
@@ -30,55 +30,71 @@ pub async fn run(
     let entity_id = resolve_id(client, &args, session.effective_act_as()).await?;
 
     let resp = client
-        .get_entity(&brain_db_sdk::wire::types::EntityGetRequest {
-            entity_id,
-            act_as: session.effective_act_as(),
-        })
-        .await?;
+        .get_entity(
+            &brain_db_sdk::wire::types::EntityGetRequest {
+                entity_id,
+                act_as: session.effective_act_as(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let entity = resp.entity;
 
     let relations_out = client
-        .list_relations_from(&RelationListFromRequest {
-            act_as: session.effective_act_as(),
-            from_entity: entity_id,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: 100,
-            cursor: Vec::new(),
-        })
-        .await?;
+        .list_relations_from(
+            &RelationListFromRequest {
+                act_as: session.effective_act_as(),
+                from_entity: entity_id,
+                relation_type_filter: String::new(),
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                include_superseded: false,
+                include_tombstoned: false,
+                limit: 100,
+                cursor: Vec::new(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let relations_in = client
-        .list_relations_to(&RelationListToRequest {
-            act_as: session.effective_act_as(),
-            to_entity: entity_id,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: 100,
-            cursor: Vec::new(),
-        })
-        .await?;
+        .list_relations_to(
+            &RelationListToRequest {
+                act_as: session.effective_act_as(),
+                to_entity: entity_id,
+                relation_type_filter: String::new(),
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                include_superseded: false,
+                include_tombstoned: false,
+                limit: 100,
+                cursor: Vec::new(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let statements = client
-        .list_statements(&StatementListRequest {
-            act_as: session.effective_act_as(),
-            subject: entity_id,
-            predicate: String::new(),
-            kind: 0,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: false,
-            include_tombstoned: false,
-            limit: 100,
-            cursor: Vec::new(),
-        })
-        .await?;
+        .list_statements(
+            &StatementListRequest {
+                act_as: session.effective_act_as(),
+                subject: entity_id,
+                predicate: String::new(),
+                kind: 0,
+                min_confidence: 0.0,
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                only_current: false,
+                include_tombstoned: false,
+                limit: 100,
+                cursor: Vec::new(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let card = EntityCard {
         id: id_to_string(&entity.entity_id),
@@ -111,7 +127,11 @@ pub async fn run(
 /// Turn the positional into an entity id. A valid UUID is used directly; a
 /// non-id name is resolved via ENTITY_RESOLVE when `--type <id>` is given.
 /// Without a type, the name case is a clean error (the resolver needs a hint).
-async fn resolve_id(client: &BrainClient, args: &EntityShowArgs, act_as: Option<brain_db_sdk::wire::types::ActAs>) -> Result<[u8; 16], BrainError> {
+async fn resolve_id(
+    client: &BrainClient,
+    args: &EntityShowArgs,
+    act_as: Option<brain_db_sdk::wire::types::ActAs>,
+) -> Result<[u8; 16], BrainError> {
     if let Ok(id) = parse_wire_id(&args.id_or_name, "entity id") {
         return Ok(id);
     }
@@ -147,7 +167,6 @@ async fn resolve_id(client: &BrainClient, args: &EntityShowArgs, act_as: Option<
             "no entity named `{}` for type {type_id}",
             args.id_or_name
         ))),
-        ResolutionOutcomeWire::Unknown => Err(BrainError::Protocol("entity resolution returned unknown outcome".into())),
     }
 }
 

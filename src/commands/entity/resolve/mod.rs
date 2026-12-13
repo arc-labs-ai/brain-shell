@@ -10,7 +10,7 @@ use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
     ActAs, EntityResolveRequest, EntityResolveResponse, ResolutionOutcomeWire,
 };
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::typed_graph::id_to_string;
 use crate::commands::Rendered;
@@ -34,15 +34,18 @@ pub(crate) async fn resolve(
     act_as: Option<ActAs>,
 ) -> Result<EntityResolveResponse, BrainError> {
     client
-        .resolve_entity(&EntityResolveRequest {
-            act_as,
-            candidate_name: args.name.clone(),
-            resolution_context: args.session.clone().unwrap_or_default(),
-            entity_type_hint: args.type_id,
-            allow_create: args.allow_create,
-            request_id: brain_db_sdk::new_id(),
-        })
+        .resolve_entity(
+            &EntityResolveRequest {
+                act_as,
+                candidate_name: args.name.clone(),
+                resolution_context: args.session.clone().unwrap_or_default(),
+                entity_type_hint: args.type_id,
+                allow_create: args.allow_create,
+            },
+            &CallOptions::for_retry(),
+        )
         .await
+        .map(|answer| answer.value)
 }
 
 /// Short label for a resolution outcome.
@@ -52,7 +55,6 @@ fn outcome_label(outcome: ResolutionOutcomeWire) -> &'static str {
         ResolutionOutcomeWire::Created => "created",
         ResolutionOutcomeWire::Ambiguous => "ambiguous",
         ResolutionOutcomeWire::NotFound => "not_found",
-        ResolutionOutcomeWire::Unknown => "unknown outcome",
     }
 }
 
@@ -78,7 +80,6 @@ fn render(resp: &EntityResolveResponse) -> AdHocTable {
             }
         }
         ResolutionOutcomeWire::NotFound => {}
-        ResolutionOutcomeWire::Unknown => {}
     }
 
     AdHocTable {

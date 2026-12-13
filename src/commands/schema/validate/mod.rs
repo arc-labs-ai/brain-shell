@@ -5,7 +5,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::SchemaValidateRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::Rendered;
 use crate::parser::SchemaValidateArgs;
@@ -19,12 +19,16 @@ pub async fn run(
 ) -> Result<Rendered, BrainError> {
     let source = super::read_source(&args.from_file)?;
     let resp = client
-        .validate_schema(&SchemaValidateRequest {
-            schema_document: source,
-            scope: brain_db_sdk::wire::types::SchemaScope::default(),
-            act_as: session.effective_act_as(),
-        })
-        .await?;
+        .validate_schema(
+            &SchemaValidateRequest {
+                schema_document: source,
+                scope: Some(brain_db_sdk::wire::types::SchemaScope::default()),
+                act_as: session.effective_act_as(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     if !resp.validation_errors.is_empty() {
         let rows: Vec<Vec<String>> = resp

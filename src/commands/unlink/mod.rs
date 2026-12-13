@@ -2,7 +2,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::UnlinkRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::parser::{parse_txn_id, UnlinkArgs};
 use crate::render::UnlinkRendered;
@@ -29,9 +29,11 @@ pub async fn run(
         source: args.src.0.raw(),
         target: args.tgt.0.raw(),
         kind: args.kind.into_wire(),
-        request_id: brain_db_sdk::new_id(),
         txn_id: txn,
     };
-    let resp = client.unlink(&request).await?;
+    let resp = client
+        .unlink(&request, &CallOptions::for_retry())
+        .await?
+        .value;
     Ok(Box::new(UnlinkRendered(resp)))
 }

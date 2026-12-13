@@ -6,7 +6,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{ObservationInput, ReasonRequest};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::parser::{parse_txn_id, ReasonArgs};
 use crate::render::ReasonSteps;
@@ -40,11 +40,13 @@ pub async fn run(
         session_filter,
         max_inferences: args.max_inferences,
         budget_wall_time_ms: args.budget_wall_time_ms,
-        request_id: Some(brain_db_sdk::new_id()),
         txn_id: txn,
     };
 
-    let inferences = client.reason(&request).await?;
+    let inferences = client
+        .reason(&request, &CallOptions::default())
+        .await?
+        .value;
     Ok(Box::new(ReasonSteps(inferences)))
 }
 

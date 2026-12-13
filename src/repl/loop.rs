@@ -70,7 +70,16 @@ pub async fn run(
         }
 
         if let Some(action) = parse_meta(trimmed) {
-            if handle_meta(action, &mut session, &mut client, &mut token, &mut profile, &mut url_config).await {
+            if handle_meta(
+                action,
+                &mut session,
+                &mut client,
+                &mut token,
+                &mut profile,
+                &mut url_config,
+            )
+            .await
+            {
                 break;
             }
             continue;
@@ -141,7 +150,15 @@ pub async fn run(
                         );
                     }
                     Some(cmd) => {
-        run_one(&mut client, &mut session, cmd, &cli.global, &token, &url_config).await;
+                        run_one(
+                            &mut client,
+                            &mut session,
+                            cmd,
+                            &cli.global,
+                            &token,
+                            &url_config,
+                        )
+                        .await;
                     }
                 }
             }
@@ -232,15 +249,24 @@ async fn run_one(
 /// Re-establish the connection in place after a drop, reusing the current
 /// credential, with bounded retry/backoff. On failure the user can still
 /// reconnect manually via `\connect`.
-async fn reconnect(client: &mut BrainClient, session: &mut Session, token: &str, url_config: &Option<ClientConfig>) {
+async fn reconnect(
+    client: &mut BrainClient,
+    session: &mut Session,
+    token: &str,
+    url_config: &Option<ClientConfig>,
+) {
     eprintln!("connection to {} lost; reconnecting…", session.server);
     let policy = brain_db_sdk::retry::RetryPolicy::default();
     let result = match url_config {
-        Some(config) => connection::connect_with_retry_config(session.server, config.clone(), &policy).await,
-        None => connection::connect_with_retry(session.server, Duration::from_secs(30), token, &policy).await,
+        Some(config) => {
+            connection::connect_with_retry_config(session.server, config.clone(), &policy).await
+        }
+        None => {
+            connection::connect_with_retry(session.server, Duration::from_secs(30), token, &policy)
+                .await
+        }
     };
-    match result
-    {
+    match result {
         Ok(new_client) => {
             *client = new_client;
             // A reconnect is a fresh connection; the server re-derives the
@@ -640,7 +666,6 @@ async fn print_caps(client: &BrainClient, session: &Session) {
     let features = &connection.server_features;
     println!("capabilities (from handshake)");
     println!("  server_id            = {}", connection.server_id);
-    println!("  wire_version         = {}", connection.chosen_version);
     println!("  bound_shard          = {}", connection.bound_shard_id);
     println!("  can_encode           = {}", perms.can_encode);
     println!("  can_recall           = {}", perms.can_recall);
@@ -656,11 +681,16 @@ async fn print_caps(client: &BrainClient, session: &Session) {
     println!("  idle_timeout_seconds = {}", features.idle_timeout_seconds);
 
     match client
-        .capabilities(&brain_db_sdk::wire::types::GetCapabilitiesRequest { act_as: session.effective_act_as() })
+        .capabilities(
+            &brain_db_sdk::wire::types::GetCapabilitiesRequest {
+                act_as: session.effective_act_as(),
+            },
+            &brain_db_sdk::CallOptions::default(),
+        )
         .await
     {
         Ok(resp) => {
-            let c = resp.capabilities;
+            let c = resp.value.capabilities;
             let namespaces = if c.schema_namespaces.is_empty() {
                 "(none — brain system namespace only)".to_string()
             } else {
@@ -713,7 +743,11 @@ async fn handle_profile_sub(
                 } else {
                     " "
                 };
-                println!("{marker:<2} {:<20} {}", name, entry.server.as_deref().unwrap_or("(URL profile)"));
+                println!(
+                    "{marker:<2} {:<20} {}",
+                    name,
+                    entry.server.as_deref().unwrap_or("(URL profile)")
+                );
             }
         }
         ProfileMeta::Show(name) => {
@@ -722,7 +756,10 @@ async fn handle_profile_sub(
                 Some(n) => match config.get_profile(&n) {
                     Ok(e) => {
                         println!("name   = {n}");
-                        println!("server = {}", e.server.as_deref().unwrap_or("(URL profile)"));
+                        println!(
+                            "server = {}",
+                            e.server.as_deref().unwrap_or("(URL profile)")
+                        );
                         // Never print the token; only confirm one is set.
                         println!("token  = set (••••)");
                     }

@@ -9,7 +9,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::RecallRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::core::MemoryId;
 use crate::parser::{parse_txn_id, RecallArgs};
@@ -71,13 +71,18 @@ pub async fn run(
         include_edges: args.include_edges,
         include_graph: args.include_graph,
         include_text: args.include_text,
-        request_id: Some(brain_db_sdk::new_id()),
         txn_id: txn,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
 
     // The smart router returns the memories it chose; `answer_kind` is an
     // internal shape signal the shell renders as a memory list.
-    let answer = client.recall(&request).await?;
+    let answer = client
+        .recall(&request, &CallOptions::default())
+        .await?
+        .value;
     for m in answer.memories() {
         session.push_recent_id(MemoryId::from_raw(m.memory_id));
     }

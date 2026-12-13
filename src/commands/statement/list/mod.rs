@@ -6,7 +6,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{StatementListRequest, StatementView};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::typed_graph::{
     id_to_string, kind_label, object_entity_id, object_label, parse_wire_id,
@@ -43,7 +43,10 @@ pub async fn run(
         limit: args.limit,
         cursor: Vec::new(),
     };
-    let mut items = client.list_statements(&request).await?;
+    let mut items = client
+        .list_statements(&request, &CallOptions::default())
+        .await?
+        .value;
 
     if let Some(obj) = object_filter {
         let obj_str = id_to_string(&obj);

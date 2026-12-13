@@ -4,7 +4,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::SchemaGetRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::Rendered;
 use crate::parser::SchemaGetArgs;
@@ -17,27 +17,25 @@ pub async fn run(
     args: SchemaGetArgs,
 ) -> Result<Rendered, BrainError> {
     let resp = client
-        .get_schema(&SchemaGetRequest {
-            namespace: args.namespace,
-            version: args.version,
-            // brain-shell speaks as the connected principal; it never
-            // impersonates another identity.
-            act_as: session.effective_act_as(),
-        })
-        .await?;
+        .get_schema(
+            &SchemaGetRequest {
+                namespace: args.namespace,
+                version: args.version,
+                // brain-shell speaks as the connected principal; it never
+                // impersonates another identity.
+                act_as: session.effective_act_as(),
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let has_source = !resp.schema_document.is_empty();
     Ok(Box::new(AdHocTable {
-        headers: vec![
-            "namespace".into(),
-            "version".into(),
-            "validator".into(),
-            "has_source".into(),
-        ],
+        headers: vec!["namespace".into(), "version".into(), "has_source".into()],
         rows: vec![vec![
             resp.namespace,
             resp.schema_version.to_string(),
-            resp.validator_version.to_string(),
             if has_source { "yes" } else { "no" }.into(),
         ]],
     }))

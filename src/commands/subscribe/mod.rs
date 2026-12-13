@@ -9,22 +9,22 @@
 //!   the server closes the stream, sending `UNSUBSCRIBE` first so the
 //!   server's registry entry doesn't leak.
 //!
-//! `--start-lsn N` makes the server replay any historical events with
-//! `lsn >= N` from the WAL before joining the live tail. The cutover
-//! is invisible to the client (no gap, no dupes). The server rejects
-//! values below the oldest available LSN with `SubscriptionLsnTooOld`.
+//! `--from-cursor GENERATION:POSITION` resumes after a journal position.
 
 use std::io::{self, Write};
 
 use brain_db_sdk::error::BrainError;
-use brain_db_sdk::wire::types::{ActAs, SubscribeRequest, SubscriptionEvent, SubscriptionFilter};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::wire::types::{
+    ActAs, SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionFilter,
+};
+use brain_db_sdk::{derive_space_id, BrainClient, CallOptions};
 use serde_json::Value;
 
 use crate::commands::render_ctx;
 use crate::parser::{OutputFormatArg, SubscribeArgs};
 use crate::render::{
-    dispatch, Render, RenderCtx, SubscriptionEventList, SubscriptionEventRendered,
+    cursor_json, cursor_text, dispatch, Render, RenderCtx, SubscriptionEventList,
+    SubscriptionEventRendered,
 };
 use crate::session::Session;
 
@@ -40,9 +40,12 @@ fn is_human_output(o: &OutputFormatArg) -> bool {
     )
 }
 
-/// Build the `SubscribeRequest` from the parsed args. `max_inflight`
-/// of 0 lets the server pick its default window.
-fn build_request(args: &SubscribeArgs, act_as: Option<ActAs>) -> SubscribeRequest {
+fn build_request(
+    args: &SubscribeArgs,
+    act_as: Option<ActAs>,
+    bound_space: [u8; 16],
+) -> Result<SubscribeRequest, BrainError> {
+    let from_cursor = args.from_cursor.as_deref().map(parse_cursor).transpose()?;
     let sessions = if args.session.is_empty() {
         None
     } else {
@@ -53,19 +56,40 @@ fn build_request(args: &SubscribeArgs, act_as: Option<ActAs>) -> SubscribeReques
     } else {
         Some(args.kind.iter().map(|k| k.into_wire()).collect())
     };
-    SubscribeRequest {
+    let space = subscription_space(act_as.as_ref(), bound_space);
+    Ok(SubscribeRequest {
         act_as,
         filter: SubscriptionFilter {
             memory_ids: None,
             session_filter: sessions,
             kinds,
             similar_to: None,
-            spaces: None,
+            spaces: Some(vec![space]),
         },
-        include_history: args.start_lsn.is_some(),
-        from_lsn: args.start_lsn,
-        max_inflight: 0,
+        include_history: args.history,
+        from_cursor,
+        max_inflight: 64,
+    })
+}
+
+pub fn subscription_space(act_as: Option<&ActAs>, bound_space: [u8; 16]) -> [u8; 16] {
+    match act_as {
+        Some(selector) if !selector.space.is_empty() => {
+            derive_space_id(&selector.namespace, &selector.space)
+        }
+        _ => bound_space,
     }
+}
+
+fn parse_cursor(raw: &str) -> Result<SubscriptionCursor, BrainError> {
+    let invalid = || BrainError::Protocol("expected cursor GENERATION:POSITION".into());
+    let (generation, position) = raw.split_once(':').ok_or_else(invalid)?;
+    let generation = uuid::Uuid::parse_str(generation).map_err(|_| invalid())?;
+    let position = position.parse().map_err(|_| invalid())?;
+    Ok(SubscriptionCursor {
+        generation: *generation.as_bytes(),
+        position,
+    })
 }
 
 pub async fn run(
@@ -73,7 +97,7 @@ pub async fn run(
     session: &mut Session,
     args: SubscribeArgs,
 ) -> Result<Rendered, BrainError> {
-    let request = build_request(&args, session.effective_act_as());
+    let request = build_request(&args, session.effective_act_as(), client.space_id())?;
 
     match args.collect {
         Some(n) => collect_n(client, &request, n).await,
@@ -88,20 +112,29 @@ async fn collect_n(
     request: &SubscribeRequest,
     n: usize,
 ) -> Result<Rendered, BrainError> {
-    let mut subscription = client.subscribe(request).await?;
+    let options = CallOptions::default();
+    let mut subscription = client.subscribe(request, &options).await?.value;
     let mut events: Vec<SubscriptionEvent> = Vec::with_capacity(n);
+    let mut server_closed = false;
     while events.len() < n {
         match subscription.next().await {
             Some(Ok(event)) => events.push(event),
             Some(Err(e)) => return Err(e),
-            None => break,
+            None => {
+                server_closed = true;
+                break;
+            }
         }
     }
-    // Best-effort clean teardown; ignore the outcome — the events
-    // we collected are the result regardless of whether the server
-    // acks the unsubscribe.
-    let _ = subscription.unsubscribe().await;
-    Ok(Box::new(SubscriptionEventList(events)))
+    let final_cursor = if server_closed {
+        subscription.last_cursor()
+    } else {
+        subscription.unsubscribe(&options).await?.value.final_cursor
+    };
+    Ok(Box::new(SubscriptionEventList {
+        events,
+        final_cursor,
+    }))
 }
 
 /// Real-time loop: render events as they arrive; clean up on Ctrl-C.
@@ -111,7 +144,8 @@ async fn stream_until_signal(
     request: &SubscribeRequest,
     session: &Session,
 ) -> Result<Rendered, BrainError> {
-    let mut subscription = client.subscribe(request).await?;
+    let options = CallOptions::default();
+    let mut subscription = client.subscribe(request, &options).await?.value;
 
     let output = session.output.clone();
     if is_human_output(&output) {
@@ -179,26 +213,25 @@ async fn stream_until_signal(
         let _ = io::stderr().flush();
     }
 
-    // Best-effort unsubscribe so the server doesn't keep the registry
-    // entry alive. Skip when the stream already errored or the server
-    // closed — the registry has cleaned up in either case.
-    if !server_closed && stream_err.is_none() {
-        let _ = subscription.unsubscribe().await;
-    }
-    // Drop the subscription explicitly so its route is deregistered
-    // before we report the summary.
-    drop(subscription);
-
     if let Some(e) = stream_err {
         return Err(e);
     }
+
+    let final_cursor = if server_closed {
+        subscription.last_cursor()
+    } else {
+        subscription.unsubscribe(&options).await?.value.final_cursor
+    };
 
     let footer = if server_closed {
         format!("(stream closed by server; {count} events)")
     } else {
         format!("(unsubscribed; {count} events)")
     };
-    Ok(Box::new(StreamSummary { footer }))
+    Ok(Box::new(StreamSummary {
+        footer,
+        final_cursor,
+    }))
 }
 
 /// One event → one line on stdout, flushed.
@@ -218,14 +251,19 @@ fn render_stream_event(ev: &SubscriptionEvent, ctx: &RenderCtx) -> io::Result<()
 /// live; this renders the one-line footer the dispatch loop emits.
 struct StreamSummary {
     footer: String,
+    final_cursor: Option<SubscriptionCursor>,
 }
 
 impl Render for StreamSummary {
     fn render_table(&self, _ctx: &RenderCtx, w: &mut dyn Write) -> io::Result<()> {
-        writeln!(w, "{}", self.footer)
+        writeln!(w, "{}", self.footer)?;
+        if let Some(cursor) = self.final_cursor {
+            writeln!(w, "final cursor {}", cursor_text(cursor))?;
+        }
+        Ok(())
     }
 
     fn render_json(&self, _ctx: &RenderCtx) -> Value {
-        Value::Null
+        serde_json::json!({ "final_cursor": self.final_cursor.map(cursor_json) })
     }
 }

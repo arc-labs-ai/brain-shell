@@ -27,7 +27,8 @@
 
 use std::io::{self, Write};
 
-use brain_db_sdk::wire::types::{EncodeResponse, MemoryKindWire, StageKind};
+use brain_db_sdk::error::WaitSettledError;
+use brain_db_sdk::wire::types::{EncodeResponse, MemoryKindWire, SpaceStatusResponse, StageKind};
 use serde_json::{json, Value};
 
 use crate::render::render::{
@@ -75,6 +76,58 @@ pub struct EncodeRendered {
     /// renderer prints one line per result so the operator sees
     /// exactly what each stage produced (or didn't).
     pub stage_results: Option<StageResultsDelta>,
+    settlement: Option<SettlementProgress>,
+}
+
+struct SettlementProgress {
+    elapsed_ms: u64,
+    outcome: Result<SpaceStatusResponse, WaitSettledError>,
+}
+
+impl SettlementProgress {
+    fn render_json(&self, write_lsn: u64) -> Value {
+        let elapsed_ms = self.elapsed_ms;
+        match &self.outcome {
+            Ok(status) => json!({
+                "state": "searchable", "elapsed_ms": elapsed_ms,
+                "target_write_lsn": write_lsn, "status": status,
+            }),
+            Err(WaitSettledError::Failed(failure)) => json!({
+                "state": "failed", "elapsed_ms": elapsed_ms,
+                "target_write_lsn": write_lsn, "failure": failure,
+            }),
+            Err(error) => json!({
+                "state": match error {
+                    WaitSettledError::Timeout(_) => "timed_out",
+                    WaitSettledError::Cancelled => "cancelled",
+                    _ => "request_failed",
+                },
+                "elapsed_ms": elapsed_ms,
+                "target_write_lsn": write_lsn,
+                "message": error.to_string(),
+            }),
+        }
+    }
+
+    fn render_table(&self, w: &mut dyn Write, write_lsn: u64) -> io::Result<()> {
+        let elapsed_ms = self.elapsed_ms;
+        match &self.outcome {
+            Ok(status) => writeln!(
+                w,
+                "→ searchable through write {} after {elapsed_ms} ms",
+                status.settled_through_lsn,
+            ),
+            Err(WaitSettledError::Failed(failure)) => writeln!(
+                w,
+                "✗ write {} (member {}) failed at {} ({}) while waiting for write {write_lsn}",
+                failure.write_lsn,
+                failure.member,
+                super::subscribe::stage_label(failure.stage),
+                super::subscribe::cause_label(failure.cause),
+            ),
+            Err(error) => writeln!(w, "✗ searchability through write {write_lsn}: {error}"),
+        }
+    }
 }
 
 /// Post-encode amendment carrying per-stage outcomes. Populated by
@@ -113,7 +166,6 @@ pub enum StageKindLabel {
     AutoEdge,
     TemporalEdge,
     Extractor,
-    Hype,
 }
 
 impl StageKindLabel {
@@ -125,7 +177,6 @@ impl StageKindLabel {
             StageKindLabel::AutoEdge => "auto_edge",
             StageKindLabel::TemporalEdge => "temporal_edge",
             StageKindLabel::Extractor => "extractor",
-            StageKindLabel::Hype => "hype",
         }
     }
 }
@@ -176,6 +227,7 @@ impl EncodeRendered {
             source_text: None,
             auto_edges_delta: None,
             stage_results: None,
+            settlement: None,
         }
     }
 
@@ -194,6 +246,19 @@ impl EncodeRendered {
     #[must_use]
     pub fn with_auto_edges_delta(mut self, delta: AutoEdgesDelta) -> Self {
         self.auto_edges_delta = Some(delta);
+        self
+    }
+
+    #[must_use]
+    pub fn with_settlement(
+        mut self,
+        elapsed_ms: u64,
+        outcome: Result<SpaceStatusResponse, WaitSettledError>,
+    ) -> Self {
+        self.settlement = Some(SettlementProgress {
+            elapsed_ms,
+            outcome,
+        });
         self
     }
 
@@ -228,7 +293,7 @@ impl Render for EncodeRendered {
 
     fn render_json(&self, _ctx: &RenderCtx) -> Value {
         let r = &self.response;
-        json!({
+        let mut output = json!({
             "memory_id": fmt_id(r.memory_id),
             "lsn": r.lsn,
             "was_deduplicated": r.was_deduplicated,
@@ -240,7 +305,11 @@ impl Render for EncodeRendered {
             "created_at_unix_nanos": r.created_at_unix_nanos,
             "edges_out_count": r.edges_out_count,
             "embedding_model_fp": fmt_hex_16(&r.embedding_model_fp),
-        })
+        });
+        if let Some(progress) = &self.settlement {
+            output["settlement"] = progress.render_json(r.lsn);
+        }
+        output
     }
 }
 
@@ -468,18 +537,13 @@ fn render_human(
         );
         writeln!(w, "{BODY_INDENT}{glyph} {phrase}")?;
     } else if r.lsn > 0 {
-        // The chain-on hint. `lsn + 1` is the position the next
-        // event would land at, so a `subscribe --start-lsn <lsn+1>`
-        // follows extraction / consolidation / edges without
-        // re-receiving this encode itself.
-        let next = r.lsn.saturating_add(1);
         let arrow = theme.paint(Token::Accent, "→", policy);
         let label_painted = theme.paint(Token::Label, "next", policy);
         let pad = LABEL_COL_WIDTH.saturating_sub("next".chars().count());
         let label_spaces = " ".repeat(pad);
-        let cmd = format!("subscribe --start-lsn {next}");
-        let cmd_painted = theme.paint(Token::Value, &cmd, policy);
-        let tail = theme.paint(Token::Muted, "to watch for extraction", policy);
+        let cmd = "subscribe --history";
+        let cmd_painted = theme.paint(Token::Value, cmd, policy);
+        let tail = theme.paint(Token::Muted, "to inspect the space lifecycle", policy);
         writeln!(
             w,
             "{arrow} {label_painted}{label_spaces}   {cmd_painted}   {tail}"
@@ -490,6 +554,10 @@ fn render_human(
     // No trailing blank inside the rule: footer hint sits flush
     // against the bottom framing, matching the top.
     writeln!(w, "{rule}")?;
+
+    if let Some(progress) = &rendered.settlement {
+        progress.render_table(w, r.lsn)?;
+    }
 
     // ── Async amendment: auto-edges delta ─────────────────────────
     // Sits below the card (NOT inside the rules) so the card itself
@@ -637,7 +705,6 @@ fn write_stages_row(w: &mut dyn Write, ctx: &RenderCtx, pending: &[StageKind]) -
                 StageKind::AutoEdge => "auto_edge",
                 StageKind::TemporalEdge => "temporal_edge",
                 StageKind::Extractor => "extractor",
-                StageKind::Hype => "hype",
             })
             .collect();
         let joined = names.join(" · ");
@@ -763,6 +830,23 @@ mod tests {
         String::from_utf8(buf).unwrap()
     }
 
+    #[test]
+    fn encode_renders_native_settlement_timeout() {
+        let timeout = std::time::Duration::from_secs(10);
+        let rendered = sample().with_settlement(10_000, Err(WaitSettledError::Timeout(timeout)));
+
+        let json = rendered.render_json(&ctx(OutputFormat::Table));
+        assert_eq!(
+            json["settlement"],
+            json!({
+                "state": "timed_out",
+                "elapsed_ms": 10_000,
+                "target_write_lsn": 1,
+                "message": "settlement wait exceeded 10s",
+            })
+        );
+    }
+
     // 1. Fresh-encode heading: status verb + LSN + short id.
     #[test]
     fn render_table_fresh_encode_shows_check_and_lsn() {
@@ -836,7 +920,7 @@ mod tests {
         assert!(out.contains("embedder"), "wide+dedup embedder row: {out}");
         assert!(out.contains("edges"), "wide+dedup edges row: {out}");
         assert!(
-            !out.contains("subscribe --start-lsn"),
+            !out.contains("subscribe --history"),
             "wide+dedup must not emit subscribe hint: {out}"
         );
         assert!(
@@ -1011,15 +1095,15 @@ mod tests {
         );
     }
 
-    // 15. Next-hint increments LSN by one.
+    // 15. Next-hint offers the lifecycle history.
     #[test]
-    fn render_table_next_hint_increments_lsn() {
+    fn render_table_next_hint_offers_history() {
         let mut r = sample();
         r.response.lsn = 5;
         let out = render(&r, OutputFormat::Table);
         assert!(
-            out.contains("subscribe --start-lsn 6"),
-            "expected next-hint LSN+1: {out}"
+            out.contains("subscribe --history"),
+            "expected history hint: {out}"
         );
         assert!(out.contains("→"), "expected arrow glyph: {out}");
         assert!(out.contains("next"), "expected next label: {out}");
@@ -1194,7 +1278,7 @@ mod tests {
             "buffered footer must hint at commit: {out}"
         );
         assert!(
-            !out.contains("subscribe --start-lsn"),
+            !out.contains("subscribe --history"),
             "buffered card must not emit subscribe hint (nothing on the wire yet): {out}"
         );
     }

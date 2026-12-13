@@ -203,11 +203,11 @@ fn help_encode() -> HelpVerb {
             row("--request-id UUID", "idempotency key (24h cache)"),
             row(
                 "--wait",
-                "wait for all pending background stages (up to 10 s)",
+                "wait for searchability through this write (up to 10 s)",
             ),
             row(
                 "--wait-auto-edges-ms N",
-                "after the card renders, watch for AUTO_DERIVED EdgeAdded events for N ms and amend the card with a delta line",
+                "after the write is acknowledged, watch for AUTO_DERIVED EdgeAdded events for N ms and amend the card with a delta line",
             ),
             row("--txn HEX", "attach to an open transaction"),
         ],
@@ -487,9 +487,10 @@ fn help_subscribe() -> HelpVerb {
                 "episodic | semantic | consolidated; repeatable",
             ),
             row(
-                "--start-lsn N",
-                "replay history from this LSN before joining the live tail (0 = oldest)",
+                "--from-cursor GENERATION:POSITION",
+                "resume after the given lifecycle journal position",
             ),
+            row("--history", "replay retained lifecycle history"),
             row(
                 "--collect N",
                 "batch: wait for exactly N events then exit",
@@ -497,12 +498,12 @@ fn help_subscribe() -> HelpVerb {
         ],
         sources: vec![],
         description: vec![
-            "Two modes. Streaming (default) tails forever — events flush per-line so `subscribe | jq` sees them as they arrive; Ctrl-C / SIGTERM unsubscribes cleanly. Batch (--collect N) waits for exactly N events and exits with the collected list.".into(),
+            "Two modes. Streaming (default) tails forever — events flush per-line so `subscribe | jq` sees them as they arrive; Ctrl-C unsubscribes cleanly. Batch (--collect N) waits for exactly N events and exits with the collected list.".into(),
             "Structured output auto-downgrades to ndjson while streaming so pretty JSON / YAML don't buffer poorly across event boundaries. Table output stays as table.".into(),
-            "Filters within a kind/session list are OR; across (kind AND session) is AND. --start-lsn below the oldest retained LSN returns SubscriptionLsnTooOld with the actual oldest in the message.".into(),
+            "Session and kind filters apply to ordinary events. Lifecycle events cover every write in the selected space. A lag event reports the missed range.".into(),
             "In the REPL, bare `subscribe` blocks the prompt — prefer running it in a second terminal so the writer (encode / forget) can fire events.".into(),
         ],
-        example: Some("subscribe --session 7 --start-lsn 0 --collect 50".into()),
+        example: Some("subscribe --session 7 --history --collect 50".into()),
         see_also: vec!["encode".into(), "forget".into(), "recall".into()],
         reference: Some(HelpReference {
             clap_command: "subscribe --help".into(),
@@ -752,7 +753,7 @@ mod tests {
         let card = render_card_table(&help_subscribe());
         assert!(card.contains("--session"));
         assert!(card.contains("--kind"));
-        assert!(card.contains("--start-lsn"));
+        assert!(card.contains("--from-cursor"));
         assert!(card.contains("--collect"));
         assert!(card.contains("subscribe --help"));
         // Notes must mention ndjson auto-downgrade so a scripting

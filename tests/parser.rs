@@ -147,7 +147,7 @@ fn one_shot_subscribe_without_collect_is_streaming_mode() {
             assert_eq!(a.collect, None);
             assert!(a.session.is_empty());
             assert!(a.kind.is_empty());
-            assert_eq!(a.start_lsn, None);
+            assert_eq!(a.from_cursor, None);
         }
         other => panic!("expected Subscribe, got {other:?}"),
     }

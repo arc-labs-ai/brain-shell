@@ -7,7 +7,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::parser::{parse_txn_id, TxnCommand};
 use crate::render::{TxnAbortRendered, TxnBeginRendered, TxnCommitRendered};
@@ -23,26 +23,39 @@ pub async fn run(
     match cmd {
         TxnCommand::Begin { idle_timeout } => {
             let request = TxnBeginRequest {
-                txn_id: brain_db_sdk::new_id(),
+                txn_id: *uuid::Uuid::now_v7().as_bytes(),
                 timeout_seconds: idle_timeout,
                 act_as: session.effective_act_as(),
             };
-            let resp = client.txn_begin(&request).await?;
+            let resp = client
+                .txn_begin(&request, &CallOptions::for_retry())
+                .await?
+                .value;
             session.active_txn = Some(resp.txn_id);
             Ok(Box::new(TxnBeginRendered(resp)))
         }
         TxnCommand::Commit { id } => {
             let bytes = resolve_txn_id(id.as_deref(), session)?;
-            let result = client.txn_commit(&TxnCommitRequest { txn_id: bytes }).await;
+            let result = client
+                .txn_commit(
+                    &TxnCommitRequest { txn_id: bytes },
+                    &CallOptions::for_retry(),
+                )
+                .await;
             clear_if_matches(session, bytes, &result);
-            let resp = result?;
+            let resp = result?.value;
             Ok(Box::new(TxnCommitRendered(resp)))
         }
         TxnCommand::Abort { id } => {
             let bytes = resolve_txn_id(id.as_deref(), session)?;
-            let result = client.txn_abort(&TxnAbortRequest { txn_id: bytes }).await;
+            let result = client
+                .txn_abort(
+                    &TxnAbortRequest { txn_id: bytes },
+                    &CallOptions::for_retry(),
+                )
+                .await;
             clear_if_matches(session, bytes, &result);
-            let resp = result?;
+            let resp = result?.value;
             Ok(Box::new(TxnAbortRendered(resp)))
         }
     }

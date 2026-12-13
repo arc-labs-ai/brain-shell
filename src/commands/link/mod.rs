@@ -2,7 +2,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::LinkRequest;
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::parser::{parse_txn_id, LinkArgs};
 use crate::render::LinkRendered;
@@ -29,9 +29,11 @@ pub async fn run(
         target: args.tgt.0.raw(),
         kind: args.kind.into_wire(),
         weight: args.weight,
-        request_id: brain_db_sdk::new_id(),
         txn_id: txn,
     };
-    let resp = client.link(&request).await?;
+    let resp = client
+        .link(&request, &CallOptions::for_retry())
+        .await?
+        .value;
     Ok(Box::new(LinkRendered(resp)))
 }

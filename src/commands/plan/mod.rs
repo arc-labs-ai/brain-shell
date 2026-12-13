@@ -7,7 +7,7 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{PlanBudget, PlanRequest, PlanState};
-use brain_db_sdk::BrainClient;
+use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::parser::{parse_txn_id, PlanArgs};
 use crate::render::PlanSteps;
@@ -44,11 +44,13 @@ pub async fn run(
         },
         strategy_hint: args.strategy.map(|s| s.into_wire()),
         session_filter,
-        request_id: Some(brain_db_sdk::new_id()),
         txn_id: txn,
     };
 
-    let frames = client.plan_frames(&request).await?;
+    let frames = client
+        .plan_frames(&request, &CallOptions::default())
+        .await?
+        .value;
     let mut steps = Vec::new();
     let mut status = None;
     for frame in frames {

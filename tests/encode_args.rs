@@ -17,6 +17,15 @@ fn parse_ok(argv: &[&str]) -> Cli {
 }
 
 #[test]
+fn encode_accepts_a_speaker() {
+    let cli = parse_ok(&["encode", "hello", "--speaker", "Ada"]);
+    let Some(Command::Encode(args)) = cli.subcommand else {
+        panic!("expected ENCODE");
+    };
+    assert_eq!(args.speaker.as_deref(), Some("Ada"));
+}
+
+#[test]
 fn encode_edge_flag_is_removed() {
     // Edges are derived server-side; the encode-time `--edge` flag is gone.
     // Use the `link` verb for explicit edges.
