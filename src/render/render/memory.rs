@@ -7,8 +7,12 @@
 
 use std::io::{self, Write};
 
-use brain_db_sdk::wire::types::MemoryResult;
+use brain_db_sdk::wire::types::{
+    ClaimCurrencyWire, ClaimValueWire, EntityRefWire, HitClaim, MemoryResult, Modality, Polarity,
+    PropertyCardinalityWire, RelationClassWire,
+};
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 use crate::render::render::{
     fmt_hex_16, fmt_hex_16_bare, fmt_id, fmt_kind, fmt_short_id, fmt_uuid,
@@ -45,15 +49,15 @@ impl Render for RecallResults {
             } else {
                 fmt_kind(r.kind).to_string()
             };
-            let salience = if (r.salience - r.salience_initial).abs() < 0.001 {
-                format!("sal={:.3}", r.salience)
+            let salience = if (r.salience_now - r.salience_initial).abs() < 0.001 {
+                format!("sal={:.3}", r.salience_now)
             } else {
-                let arrow = if r.salience < r.salience_initial {
+                let arrow = if r.salience_now < r.salience_initial {
                     "↓"
                 } else {
                     "↑"
                 };
-                format!("sal={:.3}{arrow}{:.3}", r.salience, r.salience_initial)
+                format!("sal={:.3}{arrow}{:.3}", r.salience_now, r.salience_initial)
             };
             let short = fmt_short_id(r.memory_id);
             let id_painted = theme.paint(Token::MemoryId, &short, policy).into_owned();
@@ -86,9 +90,6 @@ impl Render for RecallResults {
             // this hit. Surfacing it makes the re-sort auditable.
             if let Some(rr) = r.rerank_score {
                 meta.push(format!("rr={rr:.4}"));
-            }
-            if r.access_count > 0 {
-                meta.push(format!("acc={}", r.access_count));
             }
             if r.edges_in_count > 0 || r.edges_out_count > 0 {
                 meta.push(format!(
@@ -129,6 +130,14 @@ impl Render for RecallResults {
                     policy,
                 );
                 writeln!(w, "    {hint}")?;
+            }
+            if !r.claims.is_empty() {
+                let label = theme.paint(Token::Label, "    Claims:", policy);
+                writeln!(w, "{label}")?;
+                for claim in &r.claims {
+                    let arrow = theme.paint(Token::Muted, "→", policy);
+                    writeln!(w, "      {arrow} {}", claim_line(claim))?;
+                }
             }
             // Per-hit outgoing edge list — only when --include-edges
             // populated `r.edges`. `Some(vec![])` means "we asked, got
@@ -259,16 +268,15 @@ impl Render for RecallResults {
                     "memory_id": fmt_id(r.memory_id),
                     "similarity_score": r.similarity_score,
                     "confidence": r.confidence,
-                    "salience": r.salience,
+                    "salience_now": r.salience_now,
                     "salience_initial": r.salience_initial,
-                    "access_count": r.access_count,
                     "lsn": r.lsn,
                     "flags": r.flags,
                     "kind": fmt_kind(r.kind),
                     "space_id": fmt_uuid(&r.space_id),
                     "session_id": r.session_id,
-                    "created_at_unix_nanos": r.created_at_unix_nanos,
-                    "last_accessed_at_unix_nanos": r.last_accessed_at_unix_nanos,
+                    "ingested_at": r.ingested_at,
+                    "created_at": r.created_at,
                     "consolidated_at_unix_nanos": r.consolidated_at_unix_nanos,
                     "edges_out_count": r.edges_out_count,
                     "edges_in_count": r.edges_in_count,
@@ -300,11 +308,12 @@ impl Render for RecallResults {
                     "rerank_score": r.rerank_score,
                     "text": r.text,
                     "speaker": r.speaker,
+                    "claims": r.claims.iter().map(claim_json).collect::<Vec<_>>(),
                     "exchange": r.exchange.iter().map(|member| json!({
                         "memory_id": fmt_id(member.memory_id),
                         "text": member.text,
-                        "occurred_at_unix_nanos": member.occurred_at_unix_nanos,
-                        "created_at_unix_nanos": member.created_at_unix_nanos,
+                        "ingested_at": member.ingested_at,
+                        "created_at": member.created_at,
                         "speaker": member.speaker,
                         "matched": member.matched,
                     })).collect::<Vec<_>>(),
@@ -315,13 +324,140 @@ impl Render for RecallResults {
     }
 }
 
+/// An entity by its name, else its UUID.
+fn entity_name(entity: &EntityRefWire) -> String {
+    entity.name.clone().unwrap_or_else(|| fmt_uuid(&entity.id))
+}
+
+/// A claim value as text: an entity's name, a literal, a quantity range
+/// with its unit, a stated time.
+fn claim_value(value: &ClaimValueWire) -> String {
+    match value {
+        ClaimValueWire::Entity { entity, .. } => entity_name(entity),
+        ClaimValueWire::Literal { text } => text.clone(),
+        ClaimValueWire::Quantity { value, high, unit } => {
+            let amount = match high {
+                Some(high) => format!("{value}–{high}"),
+                None => value.clone(),
+            };
+            match unit {
+                Some(unit) => format!("{amount} {unit}"),
+                None => amount,
+            }
+        }
+        ClaimValueWire::Time { stated } => stated.clone(),
+    }
+}
+
+/// The UTC day of a unix-nanosecond instant.
+fn event_day(nanos: u64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
+        .ok()
+        .map(|at| at.date().to_string())
+}
+
+/// A wire enum's snake_case name.
+fn wire_name<T: serde::Serialize>(value: T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+/// One claim as a line: `holder · relation · value`, the relation prefixed
+/// `not` when the source denies it, then in brackets a modality other than
+/// actual, a currency other than current and the event day.
+fn claim_line(claim: &HitClaim) -> String {
+    let holder = claim
+        .holder
+        .as_ref()
+        .map_or_else(|| claim.subject_text.clone(), entity_name);
+    let relation = match claim.polarity {
+        Polarity::Negative => format!("not {}", claim.relation.label),
+        Polarity::Positive => claim.relation.label.clone(),
+    };
+    let mut marks = Vec::new();
+    if claim.modality != Modality::Actual {
+        marks.push(wire_name(claim.modality));
+    }
+    if claim.currency != ClaimCurrencyWire::Current {
+        marks.push(wire_name(claim.currency));
+    }
+    if let Some(day) = claim.event_at_unix_nanos.and_then(event_day) {
+        marks.push(day);
+    }
+    let value = claim_value(&claim.value);
+    if marks.is_empty() {
+        format!("{holder} · {relation} · {value}")
+    } else {
+        format!("{holder} · {relation} · {value} [{}]", marks.join(", "))
+    }
+}
+
+fn entity_json(entity: &EntityRefWire) -> Value {
+    json!({
+        "id": fmt_uuid(&entity.id),
+        "name": entity.name,
+        "kind": entity.kind,
+    })
+}
+
+/// A claim in the HTTP recall shape: relation tagged by `class`, value by
+/// `type`, ids as UUID and decimal strings.
+fn claim_json(claim: &HitClaim) -> Value {
+    let relation = match claim.relation.class {
+        RelationClassWire::Property(cardinality) => json!({
+            "class": "property",
+            "label": claim.relation.label,
+            "cardinality": match cardinality {
+                PropertyCardinalityWire::One => "one",
+                PropertyCardinalityWire::Many => "many",
+            },
+        }),
+        class => json!({ "class": wire_name(class), "label": claim.relation.label }),
+    };
+    let value = match &claim.value {
+        ClaimValueWire::Entity { entity, classes } => json!({
+            "type": "entity",
+            "entity": entity_json(entity),
+            "classes": &classes[..],
+        }),
+        ClaimValueWire::Literal { text } => json!({ "type": "literal", "text": text }),
+        ClaimValueWire::Quantity { value, high, unit } => {
+            json!({ "type": "quantity", "value": value, "high": high, "unit": unit })
+        }
+        ClaimValueWire::Time { stated } => json!({ "type": "time", "stated": stated }),
+    };
+    json!({
+        "holder": claim.holder.as_ref().map(entity_json),
+        "subject_text": claim.subject_text,
+        "relation": relation,
+        "value": value,
+        "polarity": claim.polarity,
+        "modality": claim.modality,
+        "kind": claim.kind,
+        "event_at_unix_nanos": claim.event_at_unix_nanos,
+        "currency": claim.currency,
+        "sources": {
+            "count": claim.sources.count(),
+            "first": claim.sources.first().iter().map(|source| json!({
+                "memory_id": fmt_id(source.memory_id),
+                "session_ordinal": source.session_ordinal,
+            })).collect::<Vec<_>>(),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::format::OutputFormat;
     use crate::render::theme::Theme;
     use crate::render::TermPolicy;
-    use brain_db_sdk::wire::types::MemoryKindWire;
+    use brain_db_sdk::wire::types::{
+        Capped, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources, ExchangeMember,
+        Known, MemoryKindWire, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason,
+    };
 
     /// Pack a `(shard, slot, version)` triple into a `WireMemoryId`,
     /// matching the server's `MemoryId::pack` bit layout.
@@ -329,41 +465,84 @@ mod tests {
         ((shard as u128) << 112) | ((slot as u128) << 64) | ((version as u128) << 32)
     }
 
+    fn member(memory_id: u128, text: &str, matched: bool) -> ExchangeMember {
+        ExchangeMember {
+            memory_id,
+            text: text.into(),
+            created_at: None,
+            promoted_assertion: None,
+            ingested_at: 1,
+            speaker: None,
+            attachments: Vec::new(),
+            matched,
+        }
+    }
+
     fn make_hit(text: &str, score: f32) -> MemoryResult {
         MemoryResult {
             speaker: None,
             memory_id: pack_memory_id(2, 17, 1),
             text: text.into(),
-            matched_statements: Vec::new(),
-            exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
-                memory_id: pack_memory_id(2, 17, 1),
-                text: text.into(),
-                occurred_at_unix_nanos: None,
-                created_at_unix_nanos: 1,
-                speaker: None,
-                matched: true,
-            }],
+            attachments: Vec::new(),
+            claims: Capped::default(),
+            matched_question: None,
+            exchange: vec![member(pack_memory_id(2, 17, 1), text, true)],
             similarity_score: score,
             confidence: score,
-            salience: 0.5,
+            salience_now: 0.5,
             kind: MemoryKindWire::Episodic,
             space_id: [0u8; 16],
             session_id: 0,
-            created_at_unix_nanos: 0,
-            last_accessed_at_unix_nanos: 0,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
+            ingested_at: 1,
             edges: None,
             contributing_retrievers: Vec::new(),
             fused_score: 0.0,
             rerank_score: None,
             salience_initial: 0.5,
-            access_count: 0,
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
+            created_at: None,
+            promoted_assertion: None,
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
+        }
+    }
+
+    fn claim(label: &str, value: ClaimValueWire) -> HitClaim {
+        HitClaim {
+            holder: Some(EntityRefWire {
+                id: [1u8; 16],
+                name: Some("Ana".into()),
+                kind: Some("person".into()),
+            }),
+            subject_text: "Ana".into(),
+            relation: ClaimRelationWire {
+                label: label.into(),
+                class: RelationClassWire::Sense,
+            },
+            value,
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            kind: ClaimKindWire::State,
+            event_at_unix_nanos: None,
+            currency: ClaimCurrencyWire::Current,
+            sources: ClaimSources::new(
+                1,
+                Capped::new(vec![ClaimSourceWire {
+                    memory_id: pack_memory_id(2, 17, 1),
+                    session_ordinal: Some(3),
+                }])
+                .unwrap(),
+            )
+            .unwrap(),
         }
     }
 
@@ -386,17 +565,8 @@ mod tests {
     #[test]
     fn renders_single_hit() {
         let mut hit = make_hit("the quick brown fox", 0.91);
-        hit.exchange.insert(
-            0,
-            brain_db_sdk::wire::types::ExchangeMember {
-                memory_id: pack_memory_id(2, 16, 1),
-                text: "earlier turn".into(),
-                occurred_at_unix_nanos: None,
-                created_at_unix_nanos: 0,
-                speaker: None,
-                matched: false,
-            },
-        );
+        hit.exchange
+            .insert(0, member(pack_memory_id(2, 16, 1), "earlier turn", false));
         let r = RecallResults(vec![hit]);
         let mut buf = Vec::new();
         r.render_table(&ctx(), &mut buf).unwrap();
@@ -534,5 +704,103 @@ mod tests {
         let s = arr[0]["similarity_score"].as_f64().unwrap();
         assert!((s - 0.91).abs() < 1e-4);
         assert_eq!(arr[0]["kind"], "episodic");
+    }
+    #[test]
+    fn claims_render_as_lines_with_their_qualifiers() {
+        let mut hit = make_hit("Ana does not like coffee", 0.9);
+        let mut denied = claim(
+            "like",
+            ClaimValueWire::Literal {
+                text: "coffee".into(),
+            },
+        );
+        denied.polarity = Polarity::Negative;
+        let mut ran = claim(
+            "ran",
+            ClaimValueWire::Quantity {
+                value: "5".into(),
+                high: Some("10".into()),
+                unit: Some("km".into()),
+            },
+        );
+        ran.modality = Modality::Intended;
+        ran.event_at_unix_nanos = Some(1_797_062_406_000_000_000);
+        let mut moved = claim(
+            "moved",
+            ClaimValueWire::Time {
+                stated: "2025-03".into(),
+            },
+        );
+        moved.holder = None;
+        moved.subject_text = "the team".into();
+        moved.currency = ClaimCurrencyWire::Ended;
+        let pet = claim(
+            "has",
+            ClaimValueWire::Entity {
+                entity: EntityRefWire {
+                    id: [2u8; 16],
+                    name: Some("Rex".into()),
+                    kind: None,
+                },
+                classes: Capped::new(vec!["dog".into()]).unwrap(),
+            },
+        );
+        hit.claims = Capped::new(vec![denied, ran, moved, pet]).unwrap();
+        let r = RecallResults(vec![hit]);
+        let mut buf = Vec::new();
+        r.render_table(&ctx(), &mut buf).unwrap();
+        let s = String::from_utf8(buf).unwrap();
+        assert!(s.contains("Claims:"), "claims label: {s}");
+        assert!(s.contains("→ Ana · not like · coffee\n"), "{s}");
+        assert!(
+            s.contains("→ Ana · ran · 5–10 km [intended, 2026-12-12]"),
+            "{s}"
+        );
+        assert!(s.contains("→ the team · moved · 2025-03 [ended]"), "{s}");
+        assert!(s.contains("→ Ana · has · Rex\n"), "{s}");
+    }
+
+    #[test]
+    fn hit_without_claims_renders_no_claims_label() {
+        let r = RecallResults(vec![make_hit("plain", 0.9)]);
+        let mut buf = Vec::new();
+        r.render_table(&ctx(), &mut buf).unwrap();
+        assert!(!String::from_utf8(buf).unwrap().contains("Claims:"));
+    }
+
+    #[test]
+    fn json_claims_take_the_http_recall_shape() {
+        let mut hit = make_hit("Ana has Rex", 0.9);
+        let mut weight = claim(
+            "weighs",
+            ClaimValueWire::Quantity {
+                value: "12".into(),
+                high: None,
+                unit: None,
+            },
+        );
+        weight.relation.class = RelationClassWire::Property(PropertyCardinalityWire::One);
+        weight.currency = ClaimCurrencyWire::Superseded;
+        hit.claims = Capped::new(vec![weight]).unwrap();
+        let v = RecallResults(vec![hit]).render_json(&ctx());
+        let claim = &v[0]["claims"][0];
+        assert_eq!(
+            claim["relation"],
+            json!({ "class": "property", "label": "weighs", "cardinality": "one" })
+        );
+        assert_eq!(
+            claim["value"],
+            json!({ "type": "quantity", "value": "12", "high": null, "unit": null })
+        );
+        assert_eq!(claim["holder"]["name"], "Ana");
+        assert_eq!(claim["polarity"], "positive");
+        assert_eq!(claim["modality"], "actual");
+        assert_eq!(claim["kind"], "state");
+        assert_eq!(claim["currency"], "superseded");
+        assert_eq!(claim["sources"]["count"], 1);
+        assert_eq!(claim["sources"]["first"][0]["session_ordinal"], 3);
+        assert_eq!(v[0]["salience_now"], json!(0.5));
+        assert!(v[0].get("access_count").is_none());
+        assert!(v[0].get("matched_statements").is_none());
     }
 }
