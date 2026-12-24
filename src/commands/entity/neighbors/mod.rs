@@ -7,7 +7,9 @@
 //! are entity ids — the relation views carry no canonical name.
 
 use brain_db_sdk::error::BrainError;
-use brain_db_sdk::wire::types::{RelationListFromRequest, RelationListToRequest};
+use brain_db_sdk::wire::types::{
+    RelationListFromRequest, RelationListToRequest, ValidityFilterWire,
+};
 use brain_db_sdk::{BrainClient, CallOptions};
 
 use crate::commands::typed_graph::{id_to_string, parse_wire_id};
@@ -29,8 +31,8 @@ pub async fn run(
                 act_as: session.effective_act_as(),
                 from_entity: root_id,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 100,
@@ -46,8 +48,8 @@ pub async fn run(
                 act_as: session.effective_act_as(),
                 to_entity: root_id,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 100,
@@ -61,7 +63,11 @@ pub async fn run(
     let mut children: Vec<GraphNode> = Vec::with_capacity(out.len() + into.len());
     for r in &out {
         children.push(GraphNode {
-            label: format!("--[{}]--> {}", r.relation_type, id_to_string(&r.to_entity)),
+            label: format!(
+                "--[{}]--> {}",
+                r.identity.relation_type,
+                id_to_string(&r.to_entity)
+            ),
             children: Vec::new(),
         });
     }
@@ -70,7 +76,7 @@ pub async fn run(
             label: format!(
                 "{} --[{}]-->",
                 id_to_string(&r.from_entity),
-                r.relation_type
+                r.identity.relation_type
             ),
             children: Vec::new(),
         });

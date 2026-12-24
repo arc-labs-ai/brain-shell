@@ -30,10 +30,7 @@ pub mod txn;
 pub use adhoc::AdHocTable;
 pub use audit_card::{AuditCard, TierOutcome};
 pub use banner::WelcomeBanner;
-pub use encode::{
-    AutoEdgeSummary, AutoEdgesDelta, EncodeRendered, StageKindLabel, StageOutcomeLabel,
-    StageResult, StageResultsDelta,
-};
+pub use encode::{AutoEdgeSummary, AutoEdgesDelta, EncodeRendered, SettlementOutcome};
 pub use entity_card::{EntityCard, MemorySummary, RelationSummary, StatementSummary};
 pub use error::RenderableError;
 pub use graph_tree::{GraphNode, GraphTree};
@@ -145,6 +142,7 @@ pub fn fmt_edge_kind(k: EdgeKindWire) -> &'static str {
         EdgeKindWire::Supports => "Supports",
         EdgeKindWire::References => "References",
         EdgeKindWire::PartOf => "PartOf",
+        EdgeKindWire::Supersedes => "Supersedes",
     }
 }
 

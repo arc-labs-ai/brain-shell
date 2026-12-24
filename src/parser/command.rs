@@ -742,9 +742,9 @@ impl PlanStrategyArg {
 
 #[derive(Debug, Args, Clone)]
 pub struct EncodeArgs {
-    /// Author of the memory.
+    /// Who created the memory's content (its source context's creator).
     #[arg(long)]
-    pub speaker: Option<String>,
+    pub creator: Option<String>,
     /// Memory text. Optional when `--from-file` or `--from-stdin`
     /// supplies the source.
     #[arg(value_name = "TEXT")]
@@ -768,7 +768,8 @@ pub struct EncodeArgs {
     /// Read memory text from stdin (shorthand for `--from-file -`).
     #[arg(long = "from-stdin", conflicts_with_all = ["text", "from_file"])]
     pub from_stdin: bool,
-    /// Wait up to 10 seconds for accepted writes through this write to become searchable.
+    /// Wait up to 10 seconds for this write's attempt to settle or halt, read from its
+    /// lifecycle events on the change feed.
     #[arg(long = "wait")]
     pub wait: bool,
     /// Watch for auto-derived edges for N milliseconds after the write is acknowledged.

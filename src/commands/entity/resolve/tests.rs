@@ -12,6 +12,7 @@ fn resp(
         resolved_entity: resolved,
         candidate_ids: candidates,
         audit_id: [0; 16],
+        short_form: false,
     }
 }
 

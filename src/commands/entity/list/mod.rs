@@ -69,6 +69,7 @@ fn build_request(
         act_as,
         entity_type_id,
         name_prefix: args.prefix.clone().unwrap_or_default(),
+        kind: String::new(),
         mention_count_min: 0,
         include_tombstoned: false,
         include_merged: false,

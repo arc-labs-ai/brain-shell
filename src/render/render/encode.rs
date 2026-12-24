@@ -27,8 +27,9 @@
 
 use std::io::{self, Write};
 
-use brain_db_sdk::error::WaitSettledError;
-use brain_db_sdk::wire::types::{EncodeResponse, MemoryKindWire, SpaceStatusResponse, StageKind};
+use brain_db_sdk::wire::types::{
+    EncodeResponse, LifecycleFailureCause, LifecycleStage, MemoryKindWire, StageKind,
+};
 use serde_json::{json, Value};
 
 use crate::render::render::{
@@ -70,127 +71,86 @@ pub struct EncodeRendered {
     /// via `--wait-auto-edges-ms`; the former means the worker had
     /// time to run and produced nothing — silent by design).
     pub auto_edges_delta: Option<AutoEdgesDelta>,
-    /// Outcomes captured by `--wait*` from `StageCompleted` events.
-    /// `Some(_)` when the user asked the shell to block on
-    /// background stages; `None` means no wait was requested. The
-    /// renderer prints one line per result so the operator sees
-    /// exactly what each stage produced (or didn't).
-    pub stage_results: Option<StageResultsDelta>,
     settlement: Option<SettlementProgress>,
+}
+
+/// How `--wait` on the write's settlement lifecycle ended. The shell reads
+/// the lifecycle events of the write (matched by its LSN) from the durable
+/// settlement journal; each attempt ends with exactly one `settled` or
+/// `halted` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementOutcome {
+    /// Every obligation of the attempt finished: a read now sees everything
+    /// the write derived.
+    Settled,
+    /// The attempt ended with a stage failure recorded and nothing in flight;
+    /// only an operator repair continues the write.
+    Halted {
+        stage: LifecycleStage,
+        cause: LifecycleFailureCause,
+    },
+    /// No terminal lifecycle event of the write arrived before the deadline.
+    TimedOut,
+    /// The feed skipped journal positions, so the write's terminal event may
+    /// have been among them.
+    Lagged { first_missed: u64, last_missed: u64 },
 }
 
 struct SettlementProgress {
     elapsed_ms: u64,
-    outcome: Result<SpaceStatusResponse, WaitSettledError>,
+    outcome: SettlementOutcome,
 }
 
 impl SettlementProgress {
     fn render_json(&self, write_lsn: u64) -> Value {
         let elapsed_ms = self.elapsed_ms;
-        match &self.outcome {
-            Ok(status) => json!({
-                "state": "searchable", "elapsed_ms": elapsed_ms,
-                "target_write_lsn": write_lsn, "status": status,
+        match self.outcome {
+            SettlementOutcome::Settled => json!({
+                "state": "settled", "elapsed_ms": elapsed_ms, "write_lsn": write_lsn,
             }),
-            Err(WaitSettledError::Failed(failure)) => json!({
-                "state": "failed", "elapsed_ms": elapsed_ms,
-                "target_write_lsn": write_lsn, "failure": failure,
+            SettlementOutcome::Halted { stage, cause } => json!({
+                "state": "halted", "elapsed_ms": elapsed_ms, "write_lsn": write_lsn,
+                "stage": super::subscribe::stage_label(stage),
+                "cause": super::subscribe::cause_label(cause),
             }),
-            Err(error) => json!({
-                "state": match error {
-                    WaitSettledError::Timeout(_) => "timed_out",
-                    WaitSettledError::Cancelled => "cancelled",
-                    _ => "request_failed",
-                },
-                "elapsed_ms": elapsed_ms,
-                "target_write_lsn": write_lsn,
-                "message": error.to_string(),
+            SettlementOutcome::TimedOut => json!({
+                "state": "timed_out", "elapsed_ms": elapsed_ms, "write_lsn": write_lsn,
+            }),
+            SettlementOutcome::Lagged {
+                first_missed,
+                last_missed,
+            } => json!({
+                "state": "lagged", "elapsed_ms": elapsed_ms, "write_lsn": write_lsn,
+                "first_missed": first_missed, "last_missed": last_missed,
             }),
         }
     }
 
     fn render_table(&self, w: &mut dyn Write, write_lsn: u64) -> io::Result<()> {
         let elapsed_ms = self.elapsed_ms;
-        match &self.outcome {
-            Ok(status) => writeln!(
+        match self.outcome {
+            SettlementOutcome::Settled => {
+                writeln!(w, "→ write {write_lsn} settled after {elapsed_ms} ms")
+            }
+            SettlementOutcome::Halted { stage, cause } => writeln!(
                 w,
-                "→ searchable through write {} after {elapsed_ms} ms",
-                status.settled_through_lsn,
+                "✗ write {write_lsn} halted at {} ({}) after {elapsed_ms} ms",
+                super::subscribe::stage_label(stage),
+                super::subscribe::cause_label(cause),
             ),
-            Err(WaitSettledError::Failed(failure)) => writeln!(
+            SettlementOutcome::TimedOut => writeln!(
                 w,
-                "✗ write {} (member {}) failed at {} ({}) while waiting for write {write_lsn}",
-                failure.write_lsn,
-                failure.member,
-                super::subscribe::stage_label(failure.stage),
-                super::subscribe::cause_label(failure.cause),
+                "✗ write {write_lsn} did not settle within {elapsed_ms} ms; it may still settle later"
             ),
-            Err(error) => writeln!(w, "✗ searchability through write {write_lsn}: {error}"),
+            SettlementOutcome::Lagged {
+                first_missed,
+                last_missed,
+            } => writeln!(
+                w,
+                "✗ the feed missed journal positions {first_missed}–{last_missed}; write {write_lsn}'s settlement was not observed"
+            ),
         }
     }
-}
-
-/// Post-encode amendment carrying per-stage outcomes. Populated by
-/// `wait_for_stages` in brain-shell after the encode response
-/// returned. The wall-clock window in `elapsed_ms` is the total
-/// time the wait helper spent listening (NOT per-stage runtime).
-#[derive(Debug, Clone)]
-pub struct StageResultsDelta {
-    pub elapsed_ms: u64,
-    pub results: Vec<StageResult>,
-    /// Stages that were on the pending checklist but didn't emit a
-    /// `StageCompleted` before the deadline. Empty on the happy
-    /// path. Surfaced so the operator sees "extractor stage timed
-    /// out" instead of a silent return.
-    pub timed_out: Vec<StageKindLabel>,
-}
-
-/// Wire-decoupled view of one `StageCompleted` event. The shell
-/// flattens the StagePayload variants into a single struct so the
-/// renderer doesn't have to know the wire enum.
-#[derive(Debug, Clone)]
-pub struct StageResult {
-    pub kind: StageKindLabel,
-    pub outcome: StageOutcomeLabel,
-    /// One-line human summary of what the stage produced, e.g.
-    /// `"2 SimilarTo edges"` or `"3 entities, 5 statements, 0
-    /// relations · succeeded"`.
-    pub summary: String,
-}
-
-/// Stage discriminator. Mirrors the SDK's `StageKind` but kept as a
-/// free enum here so the render layer doesn't re-export the wire type
-/// into its public surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StageKindLabel {
-    AutoEdge,
-    TemporalEdge,
-    Extractor,
-}
-
-impl StageKindLabel {
-    /// Snake-case label used in the rendered `stages` row and the
-    /// per-result lines. Stable so scripts can grep for it.
-    #[must_use]
-    pub fn snake(&self) -> &'static str {
-        match self {
-            StageKindLabel::AutoEdge => "auto_edge",
-            StageKindLabel::TemporalEdge => "temporal_edge",
-            StageKindLabel::Extractor => "extractor",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StageOutcomeLabel {
-    /// Stage produced at least one derived item.
-    Ok,
-    /// Stage ran cleanly but produced nothing — e.g. zero-vector
-    /// input, no extractable content. Distinct from `Ok` so we can
-    /// render `⟲` instead of `✓` and explain "nothing to add."
-    Empty,
-    /// Stage errored. The summary carries the reason.
-    Failed,
 }
 
 /// Per-encode summary of auto-edges that landed during the
@@ -226,7 +186,6 @@ impl EncodeRendered {
             response,
             source_text: None,
             auto_edges_delta: None,
-            stage_results: None,
             settlement: None,
         }
     }
@@ -249,26 +208,13 @@ impl EncodeRendered {
         self
     }
 
+    /// Attach how the wait on the write's settlement lifecycle ended.
     #[must_use]
-    pub fn with_settlement(
-        mut self,
-        elapsed_ms: u64,
-        outcome: Result<SpaceStatusResponse, WaitSettledError>,
-    ) -> Self {
+    pub fn with_settlement(mut self, elapsed_ms: u64, outcome: SettlementOutcome) -> Self {
         self.settlement = Some(SettlementProgress {
             elapsed_ms,
             outcome,
         });
-        self
-    }
-
-    /// Attach stage-completion outcomes the wait helper captured.
-    /// The renderer prints one line per stage, plus a header line
-    /// summarising elapsed time and a footer if any stages timed
-    /// out.
-    #[must_use]
-    pub fn with_stage_results(mut self, delta: StageResultsDelta) -> Self {
-        self.stage_results = Some(delta);
         self
     }
 }
@@ -302,7 +248,7 @@ impl Render for EncodeRendered {
             "space_id": fmt_hex_16(&r.space_id),
             "session_id": r.session_id,
             "kind": format!("{:?}", r.kind),
-            "created_at_unix_nanos": r.created_at_unix_nanos,
+            "ingested_at": r.ingested_at,
             "edges_out_count": r.edges_out_count,
             "embedding_model_fp": fmt_hex_16(&r.embedding_model_fp),
         });
@@ -368,7 +314,7 @@ fn render_human(
         // until TXN_COMMIT.
         let badge_plain = "◐ BUFFERED";
         let badge_p = theme.paint(Token::Warn, badge_plain, policy).to_string();
-        let age = humanize_age(r.created_at_unix_nanos);
+        let age = humanize_age(r.ingested_at);
         let right_plain = format!("in-txn · {id_short} · {age}");
         let id_painted = theme.paint(Token::MemoryId, &id_short, policy);
         let age_painted = theme.paint(Token::Muted, &age, policy);
@@ -378,7 +324,7 @@ fn render_human(
         let badge_plain = "✓ ENCODED";
         let badge_p = theme.paint(Token::Success, badge_plain, policy).to_string();
         let lsn = r.lsn;
-        let age = humanize_age(r.created_at_unix_nanos);
+        let age = humanize_age(r.ingested_at);
         let right_plain = format!("LSN {lsn} · {id_short} · {age}");
         let lsn_str = lsn.to_string();
         let lsn_painted = theme.paint(Token::Value, &lsn_str, policy);
@@ -497,9 +443,9 @@ fn render_human(
         // For dedup hits we annotate the bracket so an operator
         // doesn't mistake it for the original encode time.
         let created_value = if r.was_deduplicated {
-            fmt_time_with_note(r.created_at_unix_nanos, "dedup hit time")
+            fmt_time_with_note(r.ingested_at, "dedup hit time")
         } else {
-            fmt_time(r.created_at_unix_nanos)
+            fmt_time(r.ingested_at)
         };
         write_row(w, ctx, "created", &created_value)?;
 
@@ -585,102 +531,7 @@ fn render_human(
         }
     }
 
-    // ── Async amendment: stage results from `--wait*` ─────────────
-    // Per-stage outcomes captured by the shell's wait helper.
-    // Distinct from `auto_edges_delta`: this is the "stage done"
-    // signal (one line per stage), not the per-edge dump. Renders
-    // even when results are empty — the operator asked us to wait,
-    // so we have to report what happened (including "nothing").
-    if let Some(delta) = &rendered.stage_results {
-        let arrow = theme.paint(Token::Accent, "→", policy);
-        let header_plain = format!("waited {} ms for background stages", delta.elapsed_ms);
-        let header_painted = theme.paint(Token::Value, &header_plain, policy);
-        writeln!(w, "{arrow} {header_painted}")?;
-        for res in &delta.results {
-            let (glyph, glyph_token) = match res.outcome {
-                StageOutcomeLabel::Ok => ("✓", Token::Success),
-                StageOutcomeLabel::Empty => ("⟲", Token::Muted),
-                StageOutcomeLabel::Failed => ("✗", Token::Error),
-            };
-            let glyph_painted = theme.paint(glyph_token, glyph, policy);
-            let kind_painted = theme.paint(Token::Label, res.kind.snake(), policy);
-            // 13-char column for the stage name so the summaries
-            // line up across rows (`temporal_edge` is the longest).
-            let pad = 13_usize.saturating_sub(res.kind.snake().chars().count());
-            let kind_spaces = " ".repeat(pad);
-            // Append a "why" suffix for the empty-statement/empty-
-            // relation extractor case: without the hint, "0 statements,
-            // 0 relations" reads like a worker failure rather than
-            // a deployment-config or content-coverage outcome.
-            let summary_with_hint =
-                augment_extractor_summary(res, rendered.response.has_active_schema);
-            let summary_painted = theme.paint(Token::Value, &summary_with_hint, policy);
-            writeln!(
-                w,
-                "    {glyph_painted} {kind_painted}{kind_spaces}  {summary_painted}"
-            )?;
-        }
-        if !delta.timed_out.is_empty() {
-            let warn = theme.paint(Token::Warn, "!", policy);
-            let names: Vec<&'static str> = delta.timed_out.iter().map(|k| k.snake()).collect();
-            let phrase = format!(
-                "timed out waiting for: {} — server may still finish them later",
-                names.join(", "),
-            );
-            let phrase_painted = theme.paint(Token::Muted, &phrase, policy);
-            writeln!(w, "    {warn} {phrase_painted}")?;
-        }
-    }
-
     Ok(())
-}
-
-/// When an extractor stage reports `0 statements, 0 relations`, the
-/// raw count line doesn't tell the operator WHY. Two distinct
-/// conditions land at the same number:
-///
-/// 1. The deployment has no user-declared schema. Every proposed
-///    statement / relation is dropped by the predicate/relation_type
-///    admission filter because no predicate is registered. UX hint:
-///    "no schema declares matching predicates".
-///
-/// 2. Schema declared, but the input sentence didn't carry any
-///    predicate the schema covers. UX hint: "extractor produced no
-///    statements". The previous tier-availability hint moved out of
-///    the response — clients introspect tier state via the
-///    `GET_CAPABILITIES` op when they need it.
-///
-/// The hint is appended after the existing `· <status>` suffix so
-/// scripts that parse the leading count fields stay unaffected.
-fn augment_extractor_summary(res: &StageResult, has_active_schema: bool) -> String {
-    if res.kind != StageKindLabel::Extractor {
-        return res.summary.clone();
-    }
-    // The summary string format is owned by brain-shell — we look
-    // for the "0 statements, 0 relations" sentinel (handling both
-    // singular/plural via the shared "0 " prefix). If the kept
-    // counts are non-zero, leave the summary alone.
-    let zero_stmts = res.summary.contains("0 statement") || res.summary.contains("0 statements");
-    let zero_rels = res.summary.contains("0 relation") || res.summary.contains("0 relations");
-    if !(zero_stmts && zero_rels) {
-        return res.summary.clone();
-    }
-    // Skipped / Failed don't carry the "why nothing was kept" question
-    // — they already explain themselves. Empty maps to a different
-    // story (the extractor wasn't asked to produce anything) and we
-    // only annotate when the extractor actually ran.
-    if !matches!(res.outcome, StageOutcomeLabel::Ok) {
-        return res.summary.clone();
-    }
-    let hint = if !has_active_schema {
-        // No schema → drop all proposed statements/relations. This
-        // dominates the explanation: even with an LLM, predicate
-        // admission would reject everything.
-        "no schema declares matching predicates"
-    } else {
-        "extractor produced no statements"
-    };
-    format!("{} · {hint}", res.summary)
 }
 
 /// Render the labelled `stages` row carrying the pending background
@@ -705,6 +556,7 @@ fn write_stages_row(w: &mut dyn Write, ctx: &RenderCtx, pending: &[StageKind]) -
                 StageKind::AutoEdge => "auto_edge",
                 StageKind::TemporalEdge => "temporal_edge",
                 StageKind::Extractor => "extractor",
+                StageKind::Embedding => "embedding",
             })
             .collect();
         let joined = names.join(" · ");
@@ -804,7 +656,8 @@ mod tests {
             space_id: [0u8; 16],
             session_id: 7,
             kind: MemoryKindWire::Episodic,
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
+            processing_lag: 0,
             edges_out_count: 0,
             embedding_model_fp: [0u8; 16],
             pending_stages: Vec::new(),
@@ -831,20 +684,54 @@ mod tests {
     }
 
     #[test]
-    fn encode_renders_native_settlement_timeout() {
-        let timeout = std::time::Duration::from_secs(10);
-        let rendered = sample().with_settlement(10_000, Err(WaitSettledError::Timeout(timeout)));
-
+    fn a_settled_write_reports_its_lsn_and_wait() {
+        let rendered = sample().with_settlement(120, SettlementOutcome::Settled);
         let json = rendered.render_json(&ctx(OutputFormat::Table));
         assert_eq!(
             json["settlement"],
-            json!({
-                "state": "timed_out",
-                "elapsed_ms": 10_000,
-                "target_write_lsn": 1,
-                "message": "settlement wait exceeded 10s",
-            })
+            json!({ "state": "settled", "elapsed_ms": 120, "write_lsn": 1 })
         );
+        let out = render(&rendered, OutputFormat::Table);
+        assert!(out.contains("→ write 1 settled after 120 ms"), "{out}");
+    }
+
+    #[test]
+    fn a_halted_write_names_the_failed_stage_and_cause() {
+        let rendered = sample().with_settlement(
+            80,
+            SettlementOutcome::Halted {
+                stage: LifecycleStage::Extraction,
+                cause: LifecycleFailureCause::PermanentProviderFailure,
+            },
+        );
+        let json = rendered.render_json(&ctx(OutputFormat::Table));
+        assert_eq!(json["settlement"]["state"], "halted");
+        assert_eq!(json["settlement"]["stage"], "extraction");
+        assert_eq!(json["settlement"]["cause"], "permanent provider failure");
+        let out = render(&rendered, OutputFormat::Table);
+        assert!(
+            out.contains("✗ write 1 halted at extraction (permanent provider failure)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_wait_without_a_terminal_event_says_so() {
+        let timed_out = sample().with_settlement(10_000, SettlementOutcome::TimedOut);
+        let json = timed_out.render_json(&ctx(OutputFormat::Table));
+        assert_eq!(
+            json["settlement"],
+            json!({ "state": "timed_out", "elapsed_ms": 10_000, "write_lsn": 1 })
+        );
+        let lagged = sample().with_settlement(
+            5,
+            SettlementOutcome::Lagged {
+                first_missed: 3,
+                last_missed: 9,
+            },
+        );
+        let out = render(&lagged, OutputFormat::Table);
+        assert!(out.contains("missed journal positions 3–9"), "{out}");
     }
 
     // 1. Fresh-encode heading: status verb + LSN + short id.
@@ -989,7 +876,7 @@ mod tests {
     #[test]
     fn render_table_wide_mode_shows_created_timestamp_in_unix_nanos() {
         let mut r = sample();
-        r.response.created_at_unix_nanos = 1_700_000_000_000_000_000;
+        r.response.ingested_at = 1_700_000_000_000_000_000;
         let out = render(&r, OutputFormat::Wide);
         assert!(
             out.contains("created"),
@@ -1032,7 +919,7 @@ mod tests {
         let mut r = sample();
         r.response.was_deduplicated = true;
         r.response.lsn = 0;
-        r.response.created_at_unix_nanos = 1_700_000_000_000_000_000;
+        r.response.ingested_at = 1_700_000_000_000_000_000;
         let out = render(&r, OutputFormat::Wide);
         assert!(
             out.contains("dedup hit time"),
@@ -1388,7 +1275,7 @@ mod tests {
     #[test]
     fn render_table_created_row_shows_raw_and_human_forms() {
         let mut r = sample();
-        r.response.created_at_unix_nanos = 1_700_000_000_000_000_000;
+        r.response.ingested_at = 1_700_000_000_000_000_000;
         let out = render(&r, OutputFormat::Wide);
         let line = out
             .lines()
@@ -1408,7 +1295,7 @@ mod tests {
         let out = render(&r, OutputFormat::Table);
         for absent in ["space", "embedder", "edges", "created", "dedup"] {
             assert!(
-                !out.contains(absent),
+                !out.lines().any(|l| l.trim_start().starts_with(absent)),
                 "default mode leaked wide row `{absent}`: {out}"
             );
         }
@@ -1472,73 +1359,6 @@ mod tests {
         assert!(line.contains("(3 pending)"), "count suffix: {line}");
     }
 
-    // 30. Stage results from `--wait*` render below the card as
-    // a "→ waited Nms" header plus one line per stage with the
-    // right glyph (✓ for Ok, ⟲ for Empty, ✗ for Failed).
-    #[test]
-    fn render_stage_results_amendment_section() {
-        let r = sample().with_stage_results(StageResultsDelta {
-            elapsed_ms: 350,
-            results: vec![
-                StageResult {
-                    kind: StageKindLabel::AutoEdge,
-                    outcome: StageOutcomeLabel::Ok,
-                    summary: "2 SimilarTo edges written".into(),
-                },
-                StageResult {
-                    kind: StageKindLabel::TemporalEdge,
-                    outcome: StageOutcomeLabel::Empty,
-                    summary: "no FollowedBy edge".into(),
-                },
-                StageResult {
-                    kind: StageKindLabel::Extractor,
-                    outcome: StageOutcomeLabel::Ok,
-                    summary: "3 entities, 5 statements, 0 relations · succeeded".into(),
-                },
-            ],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            out.contains("waited 350 ms for background stages"),
-            "missing header: {out}"
-        );
-        assert!(out.contains("✓ auto_edge"), "Ok stage uses ✓ glyph: {out}");
-        assert!(
-            out.contains("⟲ temporal_edge"),
-            "Empty stage uses ⟲ glyph: {out}"
-        );
-        assert!(
-            out.contains("✓ extractor"),
-            "Ok extractor uses ✓ glyph: {out}"
-        );
-        assert!(out.contains("2 SimilarTo edges"), "auto summary: {out}");
-        assert!(
-            out.contains("3 entities, 5 statements"),
-            "extractor summary: {out}"
-        );
-    }
-
-    // 31. Timed-out stages get an explicit row instead of silently
-    // disappearing. The user asked us to wait — silence is wrong.
-    #[test]
-    fn render_stage_results_surfaces_timeouts() {
-        let r = sample().with_stage_results(StageResultsDelta {
-            elapsed_ms: 60_000,
-            results: vec![StageResult {
-                kind: StageKindLabel::AutoEdge,
-                outcome: StageOutcomeLabel::Ok,
-                summary: "1 SimilarTo edge written".into(),
-            }],
-            timed_out: vec![StageKindLabel::Extractor],
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            out.contains("timed out waiting for: extractor"),
-            "timeout row missing: {out}"
-        );
-    }
-
     // 32. Dedup hits don't render a `stages` row (no fresh write
     // → no background work).
     #[test]
@@ -1550,126 +1370,6 @@ mod tests {
         assert!(
             !out.lines().any(|l| l.contains("  stages")),
             "dedup hit must not render stages row: {out}"
-        );
-    }
-
-    // 33. Extractor stage with 0 statements + 0 relations on a
-    // no-schema deployment renders the "no schema declares matching
-    // predicates" hint, so the operator understands why nothing
-    // landed (deployment story, not a worker failure).
-    #[test]
-    fn render_extractor_zero_stmts_no_schema_appends_schema_hint() {
-        let mut r = sample();
-        r.response.has_active_schema = false;
-        let r = r.with_stage_results(StageResultsDelta {
-            elapsed_ms: 200,
-            results: vec![StageResult {
-                kind: StageKindLabel::Extractor,
-                outcome: StageOutcomeLabel::Ok,
-                summary: "1 entity, 0 statements, 0 relations · succeeded".into(),
-            }],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            out.contains("no schema declares matching predicates"),
-            "no-schema hint missing on extractor row: {out}"
-        );
-    }
-
-    // 34. Extractor stage with 0 statements + 0 relations BUT a
-    // schema IS declared — the extractor ran with predicate admission
-    // satisfied but found no sentence matching any declared predicate.
-    // Content-coverage story.
-    #[test]
-    fn render_extractor_zero_stmts_with_schema_appends_content_hint() {
-        let mut r = sample();
-        r.response.has_active_schema = true;
-        let r = r.with_stage_results(StageResultsDelta {
-            elapsed_ms: 200,
-            results: vec![StageResult {
-                kind: StageKindLabel::Extractor,
-                outcome: StageOutcomeLabel::Ok,
-                summary: "1 entity, 0 statements, 0 relations · succeeded".into(),
-            }],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            out.contains("extractor produced no statements"),
-            "schema-present hint missing on extractor row: {out}"
-        );
-        assert!(
-            !out.contains("no schema declares matching predicates"),
-            "must not emit the no-schema hint when schema IS declared: {out}"
-        );
-    }
-
-    // 35. Non-zero statement/relation counts leave the summary alone.
-    // The hint only fires for the structural ambiguity case.
-    #[test]
-    fn render_extractor_nonzero_counts_no_hint() {
-        let r = sample().with_stage_results(StageResultsDelta {
-            elapsed_ms: 200,
-            results: vec![StageResult {
-                kind: StageKindLabel::Extractor,
-                outcome: StageOutcomeLabel::Ok,
-                summary: "1 entity, 3 statements, 0 relations · succeeded".into(),
-            }],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            !out.contains("no schema declares matching predicates"),
-            "must not emit no-schema hint when statements landed: {out}"
-        );
-        assert!(
-            !out.contains("extractor produced no statements"),
-            "must not emit content hint when statements landed: {out}"
-        );
-    }
-
-    // 36. Non-Ok outcomes (Skipped / Failed / Empty) don't get the
-    // hint — they already carry their own explanation.
-    #[test]
-    fn render_extractor_zero_stmts_skipped_outcome_no_hint() {
-        let r = sample().with_stage_results(StageResultsDelta {
-            elapsed_ms: 200,
-            results: vec![StageResult {
-                kind: StageKindLabel::Extractor,
-                outcome: StageOutcomeLabel::Empty,
-                summary: "0 entities, 0 statements, 0 relations · skipped".into(),
-            }],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            !out.contains("no schema declares matching predicates"),
-            "must not annotate already-explained skipped row: {out}"
-        );
-        assert!(
-            !out.contains("extractor produced no statements"),
-            "must not annotate already-explained skipped row: {out}"
-        );
-    }
-
-    // 37. Hint only applies to extractor rows. Edge stages with
-    // their own "0 X" phrasing must not be touched.
-    #[test]
-    fn render_non_extractor_stage_summary_untouched() {
-        let r = sample().with_stage_results(StageResultsDelta {
-            elapsed_ms: 200,
-            results: vec![StageResult {
-                kind: StageKindLabel::AutoEdge,
-                outcome: StageOutcomeLabel::Empty,
-                summary: "no SimilarTo edges (below threshold or zero-vector)".into(),
-            }],
-            timed_out: Vec::new(),
-        });
-        let out = render(&r, OutputFormat::Table);
-        assert!(
-            !out.contains("no schema declares matching predicates"),
-            "must not annotate non-extractor stage: {out}"
         );
     }
 }

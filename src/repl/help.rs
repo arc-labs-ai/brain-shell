@@ -201,9 +201,10 @@ fn help_encode() -> HelpVerb {
         flags: vec![
             row("--session N", "u64; default 0; sticky via \\set session"),
             row("--request-id UUID", "idempotency key (24h cache)"),
+            row("--creator NAME", "who created the content (source context)"),
             row(
                 "--wait",
-                "wait for searchability through this write (up to 10 s)",
+                "wait for this write to settle or halt (up to 10 s)",
             ),
             row(
                 "--wait-auto-edges-ms N",

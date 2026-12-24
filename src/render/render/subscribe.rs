@@ -8,9 +8,8 @@
 use std::io::{self, Write};
 
 use brain_db_sdk::wire::types::{
-    EventType, LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
-    StageAuditStatus, StageExtractorPayload, StageKind, StagePayload, SubscriptionCursor,
-    SubscriptionEvent, SubscriptionJournalEvent,
+    ForgetMode, LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
+    SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
 };
 use comfy_table::Cell;
 use serde_json::{json, Value};
@@ -120,6 +119,35 @@ fn push_event_row(table: &mut comfy_table::Table, ctx: &RenderCtx, e: &Subscript
                     event.last_missed,
                 ),
             ),
+            SubscriptionJournalEvent::Superseded(event) => (
+                String::new(),
+                "Superseded",
+                format!(
+                    "cursor {} · {} superseded by {}",
+                    cursor_text(event.cursor),
+                    fmt_short_id(event.memory_id),
+                    fmt_short_id(event.superseded_by),
+                ),
+            ),
+            SubscriptionJournalEvent::Forgotten(event) => (
+                String::new(),
+                "Forgotten",
+                format!(
+                    "cursor {} · {} forgotten ({})",
+                    cursor_text(event.cursor),
+                    fmt_short_id(event.memory_id),
+                    forget_mode_str(event.mode),
+                ),
+            ),
+            SubscriptionJournalEvent::Restored(event) => (
+                String::new(),
+                "Restored",
+                format!(
+                    "cursor {} · {} restored",
+                    cursor_text(event.cursor),
+                    fmt_short_id(event.memory_id),
+                ),
+            ),
         };
         table.add_row(vec![
             Cell::new(lsn),
@@ -131,18 +159,14 @@ fn push_event_row(table: &mut comfy_table::Table, ctx: &RenderCtx, e: &Subscript
         ]);
         return;
     }
-    let text = if matches!(e.event_type, EventType::StageCompleted) {
-        stage_completed_summary(e).unwrap_or_else(|| e.text.clone())
-    } else {
-        e.text.clone()
-    };
+    let memory = e.memory_id.map(fmt_short_id).unwrap_or_default();
     table.add_row(vec![
         Cell::new(e.lsn),
         Cell::new(format!("{:?}", e.event_type)),
-        Cell::new(theme.paint(Token::MemoryId, &fmt_short_id(e.memory_id), policy)),
+        Cell::new(theme.paint(Token::MemoryId, &memory, policy)),
         Cell::new(e.session_id),
         Cell::new(fmt_kind(e.kind)),
-        Cell::new(text),
+        Cell::new(e.text.clone()),
     ]);
 }
 
@@ -152,6 +176,7 @@ fn event_to_json(e: &SubscriptionEvent) -> Value {
             SubscriptionJournalEvent::Lifecycle(event) => json!({
                 "event_type": "Lifecycle",
                 "cursor": cursor_json(event.cursor),
+                "memory_id": event.memory_id.map(fmt_id),
                 "write_lsn": event.write_lsn,
                 "member": event.member,
                 "attempt": event.attempt,
@@ -163,32 +188,35 @@ fn event_to_json(e: &SubscriptionEvent) -> Value {
                 "first_missed": event.first_missed,
                 "last_missed": event.last_missed,
             }),
+            SubscriptionJournalEvent::Superseded(event) => json!({
+                "event_type": "Superseded",
+                "cursor": cursor_json(event.cursor),
+                "memory_id": fmt_id(event.memory_id),
+                "superseded_by": fmt_id(event.superseded_by),
+            }),
+            SubscriptionJournalEvent::Forgotten(event) => json!({
+                "event_type": "Forgotten",
+                "cursor": cursor_json(event.cursor),
+                "memory_id": fmt_id(event.memory_id),
+                "mode": forget_mode_str(event.mode),
+            }),
+            SubscriptionJournalEvent::Restored(event) => json!({
+                "event_type": "Restored",
+                "cursor": cursor_json(event.cursor),
+                "memory_id": fmt_id(event.memory_id),
+            }),
         };
     }
     let mut out = json!({
         "lsn": e.lsn,
         "event_type": format!("{:?}", e.event_type),
-        "memory_id": fmt_id(e.memory_id),
+        "memory_id": e.memory_id.map(fmt_id),
         "session_id": e.session_id,
         "kind": fmt_kind(e.kind),
         "salience": e.salience,
         "timestamp_unix_nanos": e.timestamp_unix_nanos,
         "text": e.text,
     });
-    if let Some(map) = out.as_object_mut() {
-        if let Some(kind) = e.stage_kind {
-            map.insert("stage_kind".into(), json!(stage_kind_str(kind)));
-        }
-        if let Some(payload) = stage_extractor_payload(e) {
-            map.insert("entity_count".into(), json!(payload.entity_count));
-            map.insert("statement_count".into(), json!(payload.statement_count));
-            map.insert("relation_count".into(), json!(payload.relation_count));
-            map.insert(
-                "audit_status".into(),
-                json!(audit_status_str(payload.audit_status)),
-            );
-        }
-    }
     // EdgeAdded / EdgeRemoved / EdgeSuperseded events carry an
     // edge_payload side-channel — surface it in the JSON so spaces
     // driving on the change feed can filter on origin (AUTO_DERIVED
@@ -230,8 +258,13 @@ fn lifecycle_summary(state: LifecycleState) -> String {
         LifecycleState::Retrying { obligation } => {
             format!("retrying {}", obligation_text(obligation))
         }
-        LifecycleState::Completed { obligation, count } => {
+        LifecycleState::Completed {
+            obligation, count, ..
+        } => {
             format!("completed {} · count {count}", obligation_text(obligation))
+        }
+        LifecycleState::Skipped { obligation } => {
+            format!("skipped {}", obligation_text(obligation))
         }
         LifecycleState::Replaced {
             obligation,
@@ -247,6 +280,19 @@ fn lifecycle_summary(state: LifecycleState) -> String {
             format!("failed at {} ({})", stage_label(stage), cause_label(cause))
         }
         LifecycleState::Settled => "settled".into(),
+        LifecycleState::Halted { stage, cause } => {
+            format!("halted at {} ({})", stage_label(stage), cause_label(cause))
+        }
+        LifecycleState::HistoryChanged { ordinal } => {
+            format!("history changed · ordinal {ordinal}")
+        }
+    }
+}
+
+fn forget_mode_str(mode: ForgetMode) -> &'static str {
+    match mode {
+        ForgetMode::Soft => "soft",
+        ForgetMode::Hard => "hard",
     }
 }
 
@@ -268,6 +314,7 @@ pub fn stage_label(stage: LifecycleStage) -> &'static str {
         LifecycleStage::StatementVectors => "statement vectors",
         LifecycleStage::AutoEdges => "auto edges",
         LifecycleStage::TemporalEdges => "temporal edges",
+        LifecycleStage::Embedding => "embedding",
     }
 }
 
@@ -293,60 +340,17 @@ fn fmt_id_from_bytes(b: &[u8; 16]) -> String {
     s
 }
 
-/// Format a `StageCompleted` event's stage_payload as a short text
-/// summary for table rendering. Returns `None` if the event isn't
-/// a `StageCompleted` carrying a recognised stage payload.
-fn stage_completed_summary(e: &SubscriptionEvent) -> Option<String> {
-    let kind = e.stage_kind?;
-    match e.stage_payload.as_ref()? {
-        StagePayload::Extractor(p) => Some(format!(
-            "extractor: {} entities, {} statements, {} relations ({})",
-            p.entity_count,
-            p.statement_count,
-            p.relation_count,
-            audit_status_str(p.audit_status),
-        )),
-        StagePayload::AutoEdge(p) => Some(format!("auto_edge: {} edges written", p.edges_written)),
-        StagePayload::TemporalEdge(p) => {
-            Some(format!("temporal_edge: {} edges written", p.edges_written))
-        }
-        // Unknown stage kind: fall back to the kind name only.
-        #[allow(unreachable_patterns)]
-        _ => Some(format!("{kind:?}: (no payload)")),
-    }
-}
-
-fn stage_extractor_payload(e: &SubscriptionEvent) -> Option<&StageExtractorPayload> {
-    match e.stage_payload.as_ref()? {
-        StagePayload::Extractor(p) => Some(p),
-        _ => None,
-    }
-}
-
-fn stage_kind_str(k: StageKind) -> &'static str {
-    match k {
-        StageKind::AutoEdge => "auto_edge",
-        StageKind::TemporalEdge => "temporal_edge",
-        StageKind::Extractor => "extractor",
-    }
-}
-
-fn audit_status_str(s: StageAuditStatus) -> &'static str {
-    match s {
-        StageAuditStatus::Succeeded => "succeeded",
-        StageAuditStatus::PartiallyApplied => "partially_applied",
-        StageAuditStatus::Failed => "failed",
-        StageAuditStatus::Skipped => "skipped",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::format::OutputFormat;
     use crate::render::theme::Theme;
     use crate::render::TermPolicy;
-    use brain_db_sdk::wire::types::{EventType, LaggedEvent, LifecycleEvent, MemoryKindWire};
+    use brain_db_sdk::wire::types::{
+        EventType, LaggedEvent, LifecycleEvent, MemoryKindWire, WireMemoryId,
+    };
+
+    const MEMORY: WireMemoryId = 1;
 
     fn ctx() -> RenderCtx {
         RenderCtx {
@@ -359,7 +363,7 @@ mod tests {
     fn event(text: &str) -> SubscriptionEvent {
         SubscriptionEvent {
             event_type: EventType::Encoded,
-            memory_id: 1,
+            memory_id: Some(MEMORY),
             session_id: 7,
             text: text.into(),
             kind: MemoryKindWire::Episodic,
@@ -384,58 +388,6 @@ mod tests {
         assert!(s.contains("42"));
         assert!(s.contains("Encoded"));
         assert!(s.contains("hello"));
-    }
-
-    #[test]
-    fn stage_completed_extractor_renders_counts_and_status() {
-        use brain_db_sdk::wire::types::{
-            StageAuditStatus, StageExtractorPayload, StageKind, StageOutcome, StagePayload,
-        };
-
-        let ev = SubscriptionEvent {
-            event_type: EventType::StageCompleted,
-            memory_id: 17,
-            session_id: 0,
-            text: String::new(),
-            kind: MemoryKindWire::Episodic,
-            salience: 0.0,
-            timestamp_unix_nanos: 0,
-            lsn: 99,
-            graph_payload: None,
-            edge_payload: None,
-            stage_kind: Some(StageKind::Extractor),
-            stage_outcome: Some(StageOutcome::Ok),
-            stage_payload: Some(StagePayload::Extractor(StageExtractorPayload {
-                entity_count: 3,
-                statement_count: 5,
-                relation_count: 2,
-                dropped_count: 0,
-                contradiction_count: 0,
-                undeclared_entity_count: 0,
-                has_active_schema: false,
-                audit_status: StageAuditStatus::Succeeded,
-                error_message: String::new(),
-            })),
-            journal: None,
-        };
-
-        let r = SubscriptionEventRendered(ev);
-        let mut buf = Vec::new();
-        r.render_table(&ctx(), &mut buf).expect("render");
-        let s = String::from_utf8(buf).expect("utf8");
-        assert!(s.contains("StageCompleted"), "rendered: {s}");
-        assert!(s.contains("extractor"), "rendered: {s}");
-        assert!(s.contains("entities") && s.contains('3'), "rendered: {s}");
-        assert!(s.contains("statements") && s.contains('5'), "rendered: {s}");
-        assert!(s.contains("relations") && s.contains('2'), "rendered: {s}");
-        assert!(s.contains("succeeded"), "rendered: {s}");
-
-        let json = r.render_json(&ctx());
-        assert_eq!(json["stage_kind"], "extractor");
-        assert_eq!(json["entity_count"], 3);
-        assert_eq!(json["statement_count"], 5);
-        assert_eq!(json["relation_count"], 2);
-        assert_eq!(json["audit_status"], "succeeded");
     }
 
     #[test]
@@ -465,6 +417,7 @@ mod tests {
                     journal: Some(Box::new(SubscriptionJournalEvent::Lifecycle(
                         LifecycleEvent {
                             cursor: final_cursor,
+                            memory_id: Some(MEMORY),
                             write_lsn: 42,
                             member: 2,
                             attempt: 1,

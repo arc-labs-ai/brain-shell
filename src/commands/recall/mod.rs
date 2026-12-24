@@ -37,11 +37,7 @@ pub async fn run(
         Some(args.filter_session.clone())
     };
 
-    let kind_filter = if args.filter_kind.is_empty() {
-        None
-    } else {
-        Some(args.filter_kind.iter().map(|k| k.into_wire()).collect())
-    };
+    let kinds = args.filter_kind.iter().map(|k| k.into_wire()).collect();
 
     let age_bound_unix_nanos = args.max_age_seconds.map(|secs| {
         // The wire field is an absolute lower-bound timestamp ("keep
@@ -66,7 +62,12 @@ pub async fn run(
         session_filter,
         age_bound_unix_nanos,
         as_of_record_time_unix_nanos: None,
-        kind_filter,
+        kinds,
+        speaker: None,
+        entity: None,
+        state: Default::default(),
+        event_operator: None,
+        time_window: None,
         salience_floor: args.salience_floor,
         include_edges: args.include_edges,
         include_graph: args.include_graph,

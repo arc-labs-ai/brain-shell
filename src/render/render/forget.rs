@@ -51,6 +51,7 @@ mod tests {
             memory_id: 0x1234,
             was_already_forgotten: false,
             edges_removed: 3,
+            restore_until: None,
         };
         let mut buf = Vec::new();
         r.render_table(&ctx(), &mut buf).unwrap();
@@ -66,6 +67,7 @@ mod tests {
             memory_id: 0xabcd,
             was_already_forgotten: true,
             edges_removed: 0,
+            restore_until: None,
         };
         let v = r.render_json(&ctx());
         assert_eq!(v["was_already_forgotten"], true);

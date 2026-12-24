@@ -86,6 +86,7 @@ fn value_label(value: &StatementValueWire) -> String {
         StatementValueWire::Float(f) => f.to_string(),
         StatementValueWire::Bool(b) => b.to_string(),
         StatementValueWire::UnixNanos(n) => n.to_string(),
+        StatementValueWire::Time(stated) => stated.clone(),
         StatementValueWire::Blob(b) => format!("<{} bytes>", b.len()),
     }
 }

@@ -8,7 +8,8 @@
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
-    ActAs, RelationListFromRequest, RelationListToRequest, RelationView, WireUuid,
+    ActAs, RelationListFromRequest, RelationListToRequest, RelationView, ValidityFilterWire,
+    WireUuid,
 };
 use brain_db_sdk::{BrainClient, CallOptions};
 
@@ -90,8 +91,8 @@ pub async fn run(
         .iter()
         .map(|r| {
             vec![
-                id_to_string(&r.relation_id),
-                r.relation_type.clone(),
+                id_to_string(&r.identity.relation_id),
+                r.identity.relation_type.clone(),
                 id_to_string(&r.from_entity),
                 id_to_string(&r.to_entity),
                 format!("{:.2}", r.confidence),
@@ -121,8 +122,8 @@ fn from_request(
         act_as,
         from_entity,
         relation_type_filter: type_filter,
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit,
@@ -140,8 +141,8 @@ fn to_request(
         act_as,
         to_entity,
         relation_type_filter: type_filter,
-        time_range_start_unix_nanos: 0,
-        time_range_end_unix_nanos: 0,
+        label_filter: String::new(),
+        validity: ValidityFilterWire::Any,
         include_superseded: false,
         include_tombstoned: false,
         limit,

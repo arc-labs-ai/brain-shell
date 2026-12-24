@@ -11,7 +11,7 @@
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::wire::types::{
     RelationListFromRequest, RelationListToRequest, RelationView, ResolutionOutcomeWire,
-    StatementListRequest,
+    StatementListRequest, ValidityFilterWire,
 };
 use brain_db_sdk::{BrainClient, CallOptions};
 
@@ -47,8 +47,8 @@ pub async fn run(
                 act_as: session.effective_act_as(),
                 from_entity: entity_id,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 100,
@@ -64,8 +64,8 @@ pub async fn run(
                 act_as: session.effective_act_as(),
                 to_entity: entity_id,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 100,
@@ -178,6 +178,6 @@ fn relation_summary(r: &RelationView, other: [u8; 16]) -> RelationSummary {
     RelationSummary {
         other_id: other_id.clone(),
         other_name: other_id,
-        predicate: r.relation_type.clone(),
+        predicate: r.identity.relation_type.clone(),
     }
 }

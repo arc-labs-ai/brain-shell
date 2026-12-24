@@ -125,6 +125,7 @@ mod tests {
                 field: Some("text".into()),
                 expected: Some("non-empty".into()),
                 actual: Some("0 bytes".into()),
+                lifecycle_reason: None,
             }),
             retry_after_ms: None,
         };

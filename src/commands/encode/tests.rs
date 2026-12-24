@@ -1,12 +1,15 @@
 use super::*;
 use brain_db_sdk::wire::types::{
-    EdgeEventPayload, MemoryKindWire, StageAutoEdgePayload, StageExtractorPayload,
+    EdgeEventPayload, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleStage,
+    LifecycleState, MemoryKindWire, SubscriptionCursor, SubscriptionJournalEvent,
 };
+
+const WRITE_LSN: u64 = 11;
 
 fn base_event(event_type: EventType, memory_id: u128) -> SubscriptionEvent {
     SubscriptionEvent {
         event_type,
-        memory_id,
+        memory_id: Some(memory_id),
         session_id: 0,
         text: String::new(),
         kind: MemoryKindWire::Episodic,
@@ -22,70 +25,113 @@ fn base_event(event_type: EventType, memory_id: u128) -> SubscriptionEvent {
     }
 }
 
-#[test]
-fn auto_edge_stage_summary_uses_similar_to_phrasing() {
-    let mut ev = base_event(EventType::StageCompleted, 7);
-    ev.stage_kind = Some(StageKind::AutoEdge);
-    ev.stage_outcome = Some(StageOutcome::Ok);
-    ev.stage_payload = Some(StagePayload::AutoEdge(StageAutoEdgePayload {
-        edges_written: 2,
-    }));
-    let res = stage_result_from_event(&ev).expect("stage result");
-    assert_eq!(res.kind, StageKindLabel::AutoEdge);
-    assert_eq!(res.outcome, StageOutcomeLabel::Ok);
-    assert_eq!(res.summary, "2 SimilarTo edges written");
+fn cursor(position: u64) -> SubscriptionCursor {
+    SubscriptionCursor {
+        generation: [1; 16],
+        position,
+    }
+}
+
+fn lifecycle(write_lsn: u64, state: LifecycleState) -> SubscriptionEvent {
+    SubscriptionEvent {
+        journal: Some(Box::new(SubscriptionJournalEvent::Lifecycle(
+            LifecycleEvent {
+                cursor: cursor(write_lsn),
+                memory_id: None,
+                write_lsn,
+                member: 0,
+                attempt: 0,
+                state,
+            },
+        ))),
+        ..base_event(EventType::Lifecycle, 7)
+    }
 }
 
 #[test]
-fn extractor_summary_matches_render_count_format() {
-    let mut ev = base_event(EventType::StageCompleted, 7);
-    ev.stage_kind = Some(StageKind::Extractor);
-    ev.stage_outcome = Some(StageOutcome::Ok);
-    ev.stage_payload = Some(StagePayload::Extractor(StageExtractorPayload {
-        entity_count: 3,
-        statement_count: 5,
-        relation_count: 0,
-        dropped_count: 0,
-        contradiction_count: 0,
-        undeclared_entity_count: 0,
-        has_active_schema: false,
-        audit_status: StageAuditStatus::Succeeded,
-        error_message: String::new(),
-    }));
-    let res = stage_result_from_event(&ev).expect("stage result");
-    // The render layer's augment_extractor_summary keys off this exact
-    // "N statements, N relations" phrasing — keep them in lockstep.
+fn the_wait_ends_when_the_writes_attempt_settles() {
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&lifecycle(WRITE_LSN, LifecycleState::Accepted));
+    watch.observe(&base_event(EventType::Encoded, 7));
+    assert_eq!(watch.outcome(), None);
+    watch.observe(&lifecycle(WRITE_LSN, LifecycleState::Settled));
+    assert_eq!(watch.outcome(), Some(SettlementOutcome::Settled));
+}
+
+#[test]
+fn another_writes_terminal_event_does_not_end_the_wait() {
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&lifecycle(WRITE_LSN + 1, LifecycleState::Settled));
+    assert_eq!(watch.outcome(), None);
+}
+
+#[test]
+fn a_stage_failure_waits_for_the_attempt_to_halt() {
+    let failure = (
+        LifecycleStage::Extraction,
+        LifecycleFailureCause::RetryExhausted,
+    );
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&lifecycle(
+        WRITE_LSN,
+        LifecycleState::Failed {
+            stage: failure.0,
+            cause: failure.1,
+        },
+    ));
     assert_eq!(
-        res.summary,
-        "3 entities, 5 statements, 0 relations · succeeded"
+        watch.outcome(),
+        None,
+        "independent stages may still drain after a failure"
+    );
+    watch.observe(&lifecycle(
+        WRITE_LSN,
+        LifecycleState::Halted {
+            stage: failure.0,
+            cause: failure.1,
+        },
+    ));
+    assert_eq!(
+        watch.outcome(),
+        Some(SettlementOutcome::Halted {
+            stage: failure.0,
+            cause: failure.1,
+        })
     );
 }
 
 #[test]
-fn failed_extractor_summary_carries_the_error() {
-    let mut ev = base_event(EventType::StageCompleted, 7);
-    ev.stage_kind = Some(StageKind::Extractor);
-    ev.stage_outcome = Some(StageOutcome::Failed);
-    ev.stage_payload = Some(StagePayload::Extractor(StageExtractorPayload {
-        entity_count: 0,
-        statement_count: 0,
-        relation_count: 0,
-        dropped_count: 0,
-        contradiction_count: 0,
-        undeclared_entity_count: 0,
-        has_active_schema: false,
-        audit_status: StageAuditStatus::Failed,
-        error_message: "llm timeout".into(),
-    }));
-    let res = stage_result_from_event(&ev).expect("stage result");
-    assert_eq!(res.outcome, StageOutcomeLabel::Failed);
-    assert!(res.summary.contains("llm timeout"), "got: {}", res.summary);
+fn a_journal_gap_before_the_terminal_event_is_reported() {
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&SubscriptionEvent {
+        journal: Some(Box::new(SubscriptionJournalEvent::Lagged(LaggedEvent {
+            cursor: cursor(9),
+            first_missed: 4,
+            last_missed: 9,
+        }))),
+        ..base_event(EventType::Lagged, 7)
+    });
+    assert_eq!(
+        watch.outcome(),
+        Some(SettlementOutcome::Lagged {
+            first_missed: 4,
+            last_missed: 9,
+        })
+    );
 }
 
 #[test]
-fn non_stage_event_yields_no_stage_result() {
-    let ev = base_event(EventType::Encoded, 7);
-    assert!(stage_result_from_event(&ev).is_none());
+fn the_first_terminal_outcome_is_kept() {
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&lifecycle(WRITE_LSN, LifecycleState::Settled));
+    watch.observe(&lifecycle(
+        WRITE_LSN,
+        LifecycleState::Halted {
+            stage: LifecycleStage::Embedding,
+            cause: LifecycleFailureCause::InvalidData,
+        },
+    ));
+    assert_eq!(watch.outcome(), Some(SettlementOutcome::Settled));
 }
 
 #[test]
