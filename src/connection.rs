@@ -112,7 +112,9 @@ pub async fn connect_with_retry_config(
             Ok(client) => return Ok(client),
             Err(err) => match policy.step(attempt, &err) {
                 RetryStep::Retry(delay) => {
-                    if let Some(d) = delay { tokio::time::sleep(d).await; }
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
                     attempt += 1;
                 }
                 RetryStep::GiveUp => return Err(err),

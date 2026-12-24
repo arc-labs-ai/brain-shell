@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use brain_db_sdk::error::BrainError;
 use brain_db_sdk::ClientConfig;
-use clap::{CommandFactory, Parser};
 use clap::parser::ValueSource;
+use clap::{CommandFactory, Parser};
 
 use crate::cli::config::Config;
 use crate::cli::credential::{self, CredentialInputs};
@@ -47,9 +47,7 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let sources = Cli::command()
-        .try_get_matches_from(&argv)
-        .ok();
+    let sources = Cli::command().try_get_matches_from(&argv).ok();
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(e) => {
@@ -107,18 +105,26 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     let resolved = match credential::resolve(
         &settings_file,
         &CredentialInputs {
-            profile_flag: cli.global.profile.as_deref().map(|value| credential::SourcedInput {
-                value,
-                source: input_source(sources.as_ref(), "profile"),
-            }),
+            profile_flag: cli
+                .global
+                .profile
+                .as_deref()
+                .map(|value| credential::SourcedInput {
+                    value,
+                    source: input_source(sources.as_ref(), "profile"),
+                }),
             token: token.as_deref().map(|value| credential::SourcedInput {
                 value,
                 source: input_source(sources.as_ref(), "token"),
             }),
-            url: cli.global.url.as_deref().map(|value| credential::SourcedInput {
-                value,
-                source: input_source(sources.as_ref(), "url"),
-            }),
+            url: cli
+                .global
+                .url
+                .as_deref()
+                .map(|value| credential::SourcedInput {
+                    value,
+                    source: input_source(sources.as_ref(), "url"),
+                }),
             server_override: server_override.map(|value| credential::SourcedInput {
                 value,
                 source: input_source(sources.as_ref(), "server"),
@@ -141,7 +147,9 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
         }
     };
 
-    let timeout = resolved.request_timeout.unwrap_or_else(|| Duration::from_secs(cli.global.timeout));
+    let timeout = resolved
+        .request_timeout
+        .unwrap_or_else(|| Duration::from_secs(cli.global.timeout));
 
     // Output format: per-invocation flag > persisted setting > `Auto`.
     let output_format = cli.global.output.clone().unwrap_or(match settings.output {
@@ -160,14 +168,16 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
     }
     let client = match match url_config.clone() {
         Some(config) => connection::connect_with_retry_config(addr, config, &connect_policy).await,
-        None => connection::connect_with_retry(addr, timeout, &resolved.token, &connect_policy).await,
+        None => {
+            connection::connect_with_retry(addr, timeout, &resolved.token, &connect_policy).await
+        }
     } {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("connect failed: {e}");
-                return ExitCode::from(crate::exit::for_error(&e));
-            }
-        };
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("connect failed: {e}");
+            return ExitCode::from(crate::exit::for_error(&e));
+        }
+    };
 
     let mut session = Session::from_settings(addr, output_format, &settings);
     // A connection only exists with a token, so the session is always
@@ -180,7 +190,15 @@ pub async fn dispatch_argv(argv: Vec<String>) -> ExitCode {
 
     // ── bare `brain` / `brain shell` → launch the interactive REPL ─
     if matches!(cli.subcommand, None | Some(Command::Shell)) {
-        return match crate::repl::run_loop(session, client, resolved.token, profile_name, url_config).await {
+        return match crate::repl::run_loop(
+            session,
+            client,
+            resolved.token,
+            profile_name,
+            url_config,
+        )
+        .await
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -394,7 +412,11 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
                 } else {
                     " "
                 };
-                println!("{marker:<2} {:<20} {}", name, entry.server.as_deref().unwrap_or("(URL profile)"));
+                println!(
+                    "{marker:<2} {:<20} {}",
+                    name,
+                    entry.server.as_deref().unwrap_or("(URL profile)")
+                );
             }
             ExitCode::SUCCESS
         }
@@ -404,9 +426,18 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
                 Some(n) => match config.get_profile(&n) {
                     Ok(e) => {
                         println!("name   = {n}");
-                        println!("server = {}", e.server.as_deref().unwrap_or("(URL profile)"));
+                        println!(
+                            "server = {}",
+                            e.server.as_deref().unwrap_or("(URL profile)")
+                        );
                         // Never print the token; just confirm one is set.
-                        println!("token  = {}", e.token.as_deref().map(redact).unwrap_or_else(|| "(URL profile)".to_owned()));
+                        println!(
+                            "token  = {}",
+                            e.token
+                                .as_deref()
+                                .map(redact)
+                                .unwrap_or_else(|| "(URL profile)".to_owned())
+                        );
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -476,7 +507,10 @@ fn run_profile(cmd: ProfileCommand, globals: &GlobalOpts) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let server = globals.server.as_deref().unwrap_or(crate::parser::command::DEFAULT_SERVER);
+            let server = globals
+                .server
+                .as_deref()
+                .unwrap_or(crate::parser::command::DEFAULT_SERVER);
             match config.add_profile(&name, server, token) {
                 Ok(()) => match config.save() {
                     Ok(()) => {

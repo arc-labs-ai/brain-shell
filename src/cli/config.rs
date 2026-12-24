@@ -229,7 +229,10 @@ impl Config {
                     }
                 })?;
                 validate_profiles(&file)?;
-                Ok(Self { file, path: path.to_path_buf() })
+                Ok(Self {
+                    file,
+                    path: path.to_path_buf(),
+                })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 file: ConfigFile::default(),
@@ -869,13 +872,18 @@ mod tests {
         let t = TempDir::new().unwrap();
         let path = cfg_path(&t);
         let mut c = Config::load_or_default_at(&path).unwrap();
-        c.set_url_profile("cloud", "brain://brain_KEY@127.0.0.1:18080").unwrap();
+        c.set_url_profile("cloud", "brain://brain_KEY@127.0.0.1:18080")
+            .unwrap();
         c.save().unwrap();
         let re = Config::load_or_default_at(&path).unwrap();
         let p = re.get_profile("cloud").unwrap();
         assert_eq!(p.url.as_deref(), Some("brain://brain_KEY@127.0.0.1:18080"));
 
-        fs::write(&path, "[profiles.bad]\nserver = \"h:1\"\nurl = \"brain://x@h:1\"\n").unwrap();
+        fs::write(
+            &path,
+            "[profiles.bad]\nserver = \"h:1\"\nurl = \"brain://x@h:1\"\n",
+        )
+        .unwrap();
         let err = Config::load_or_default_at(&path).unwrap_err();
         assert!(err.to_string().contains("profile 'bad'"));
     }

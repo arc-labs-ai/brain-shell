@@ -56,17 +56,31 @@ fn a_url_profile_round_trips_to_disk() {
         .expect("run brain");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "stdout: {stdout}");
-    assert!(stdout.contains("cloud"), "the stored profile must list: {stdout}");
+    assert!(
+        stdout.contains("cloud"),
+        "the stored profile must list: {stdout}"
+    );
 }
 
 #[test]
 fn profile_add_refuses_a_url_together_with_a_token() {
     let home = tempfile::tempdir().unwrap();
     let out = brain(home.path())
-        .args(["profile", "add", "both", "--url", URL, "--token", "sometoken"])
+        .args([
+            "profile",
+            "add",
+            "both",
+            "--url",
+            URL,
+            "--token",
+            "sometoken",
+        ])
         .output()
         .expect("run brain");
-    assert!(!out.status.success(), "a conflicting pair must not be stored");
+    assert!(
+        !out.status.success(),
+        "a conflicting pair must not be stored"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--url") && stderr.contains("--token"),

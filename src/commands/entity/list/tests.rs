@@ -32,5 +32,8 @@ fn build_request_rejects_non_numeric_type() {
         limit: 50,
         prefix: None,
     };
-    assert!(matches!(build_request(&args, None), Err(BrainError::Protocol(_))));
+    assert!(matches!(
+        build_request(&args, None),
+        Err(BrainError::Protocol(_))
+    ));
 }

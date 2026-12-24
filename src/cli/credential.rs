@@ -91,7 +91,7 @@ impl CredentialSource {
             CredentialSource::Url => "URL",
             CredentialSource::Token => "(token)",
         }
-}
+    }
 }
 
 /// The resolved connection credential.
@@ -147,13 +147,25 @@ pub fn resolve(
                 name: name.to_owned(),
                 known: config.profiles().keys().cloned().collect(),
             })?;
-        return resolve_profile(entry, CredentialSource::ProfileFlag { name: name.to_owned(), form: profile_form(entry) });
+        return resolve_profile(
+            entry,
+            CredentialSource::ProfileFlag {
+                name: name.to_owned(),
+                form: profile_form(entry),
+            },
+        );
     }
 
     // 2. --url / BRAIN_URL. A profile remains authoritative when both are
     // supplied, preserving the established profile precedence.
-    let url_is_flag = inputs.url.map(|s| s.source == InputSource::Flag).unwrap_or(false);
-    let token_is_flag = inputs.token.map(|s| s.source == InputSource::Flag).unwrap_or(false);
+    let url_is_flag = inputs
+        .url
+        .map(|s| s.source == InputSource::Flag)
+        .unwrap_or(false);
+    let token_is_flag = inputs
+        .token
+        .map(|s| s.source == InputSource::Flag)
+        .unwrap_or(false);
     if token_is_flag && url_is_flag {
         return Err(CredentialError::UrlConflict { flag: "--token" });
     }
@@ -162,7 +174,12 @@ pub fn resolve(
     // environment variable, and only two flags in conflict are an error.
     if !token_is_flag {
         if let Some(url_input) = inputs.url.filter(|s| !s.value.is_empty()) {
-            if url_is_flag && inputs.server_override.map(|s| s.source == InputSource::Flag).unwrap_or(false) {
+            if url_is_flag
+                && inputs
+                    .server_override
+                    .map(|s| s.source == InputSource::Flag)
+                    .unwrap_or(false)
+            {
                 return Err(CredentialError::UrlConflict { flag: "--server" });
             }
             return resolve_url(url_input.value, CredentialSource::Url);
@@ -196,7 +213,13 @@ pub fn resolve(
                 name: name.to_owned(),
                 known: config.profiles().keys().cloned().collect(),
             })?;
-        return resolve_profile(entry, CredentialSource::ActiveProfile { name: name.to_owned(), form: profile_form(entry) });
+        return resolve_profile(
+            entry,
+            CredentialSource::ActiveProfile {
+                name: name.to_owned(),
+                form: profile_form(entry),
+            },
+        );
     }
 
     // 4. fail-closed.
@@ -204,44 +227,48 @@ pub fn resolve(
 }
 
 fn resolve_url(url: &str, source: CredentialSource) -> Result<ResolvedCredential, CredentialError> {
-        let parsed = BrainUrl::parse(url)?;
-        if parsed.endpoint() != Endpoint::Wire {
-            return Err(CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
+    let parsed = BrainUrl::parse(url)?;
+    if parsed.endpoint() != Endpoint::Wire {
+        return Err(CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
                 "brain+https URLs select the HTTP edge, which brain-shell's native wire connection does not support; use a brain:// URL".into(),
             )));
-        }
-        let (host, port, config) = parsed.clone().into_parts();
-        let token = match &config.auth {
-            Auth::Token(bytes) => String::from_utf8(bytes.clone()).map_err(|_| {
-                CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
-                    "connection URL credential is not valid UTF-8".into(),
-                ))
-            })?,
-            // A URL always yields token auth today, but a panic here would turn
-            // a future change into a CLI crash, so it is refused instead.
-            Auth::Mtls(_) => {
-                return Err(CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
+    }
+    let (host, port, config) = parsed.clone().into_parts();
+    let token = match &config.auth {
+        Auth::Token(bytes) => String::from_utf8(bytes.clone()).map_err(|_| {
+            CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
+                "connection URL credential is not valid UTF-8".into(),
+            ))
+        })?,
+        // A URL always yields token auth today, but a panic here would turn
+        // a future change into a CLI crash, so it is refused instead.
+        Auth::Mtls(_) => {
+            return Err(CredentialError::Url(brain_db_sdk::error::BrainError::Protocol(
                     "a connection URL produced an mTLS credential, which brain-shell does not support".into(),
                 )));
-            }
-        };
-        let server = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        Ok(ResolvedCredential {
-            server,
-            token,
-            source,
-            namespace: parsed.namespace().map(str::to_owned),
-            request_timeout: parsed.request_timeout(),
-            url_config: Some(config),
-        })
+        }
+    };
+    let server = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ResolvedCredential {
+        server,
+        token,
+        source,
+        namespace: parsed.namespace().map(str::to_owned),
+        request_timeout: parsed.request_timeout(),
+        url_config: Some(config),
+    })
 }
 
 fn profile_form(entry: &crate::cli::config::ProfileEntry) -> ProfileForm {
-    if entry.url.is_some() { ProfileForm::Url } else { ProfileForm::ServerToken }
+    if entry.url.is_some() {
+        ProfileForm::Url
+    } else {
+        ProfileForm::ServerToken
+    }
 }
 
 fn resolve_profile(
@@ -253,8 +280,12 @@ fn resolve_profile(
     }
     match (entry.server.as_deref(), entry.token.as_deref()) {
         (Some(server), Some(token)) => Ok(ResolvedCredential {
-            server: server.to_owned(), token: token.to_owned(), source,
-            url_config: None, namespace: None, request_timeout: None,
+            server: server.to_owned(),
+            token: token.to_owned(),
+            source,
+            url_config: None,
+            namespace: None,
+            request_timeout: None,
         }),
         _ => Err(CredentialError::NoCredential),
     }
@@ -279,11 +310,17 @@ mod tests {
     }
 
     fn flag(value: &str) -> SourcedInput<'_> {
-        SourcedInput { value, source: InputSource::Flag }
+        SourcedInput {
+            value,
+            source: InputSource::Flag,
+        }
     }
 
     fn env(value: &str) -> SourcedInput<'_> {
-        SourcedInput { value, source: InputSource::Environment }
+        SourcedInput {
+            value,
+            source: InputSource::Environment,
+        }
     }
 
     #[test]
@@ -301,7 +338,13 @@ mod tests {
         .unwrap();
         assert_eq!(r.server, "10.0.0.1:9090");
         assert_eq!(r.token, "tok-work");
-        assert_eq!(r.source, CredentialSource::ProfileFlag { name: "work".into(), form: ProfileForm::ServerToken });
+        assert_eq!(
+            r.source,
+            CredentialSource::ProfileFlag {
+                name: "work".into(),
+                form: ProfileForm::ServerToken
+            }
+        );
     }
 
     #[test]
@@ -373,7 +416,13 @@ mod tests {
         let r = resolve(&c, &CredentialInputs::default()).unwrap();
         assert_eq!(r.server, "10.0.0.1:9090");
         assert_eq!(r.token, "tok-work");
-        assert_eq!(r.source, CredentialSource::ActiveProfile { name: "work".into(), form: ProfileForm::ServerToken });
+        assert_eq!(
+            r.source,
+            CredentialSource::ActiveProfile {
+                name: "work".into(),
+                form: ProfileForm::ServerToken
+            }
+        );
     }
 
     #[test]
@@ -406,7 +455,10 @@ mod tests {
             token: Some(flag("ignored")),
             ..Default::default()
         }).unwrap_err();
-        assert!(matches!(r, CredentialError::UrlConflict { flag: "--token" }));
+        assert!(matches!(
+            r,
+            CredentialError::UrlConflict { flag: "--token" }
+        ));
 
         let r = resolve(&c, &CredentialInputs {
             url: Some(flag("brain://brain_REPLACE_WITH_YOUR_KEY@127.0.0.1:18080/acme?request_timeout_ms=123")),
@@ -420,30 +472,55 @@ mod tests {
     #[test]
     fn profile_beats_url_and_url_conflicts_with_server() {
         let c = config_with(&[("work", "10.0.0.1:9090", "tok-work")], Some("work"));
-        let r = resolve(&c, &CredentialInputs {
-            profile_flag: Some(flag("work")),
-            url: Some(flag("brain://brain_REPLACE_WITH_YOUR_KEY@127.0.0.1:18080/acme")),
-            ..Default::default()
-        }).unwrap();
-        assert_eq!(r.source, CredentialSource::ProfileFlag { name: "work".into(), form: ProfileForm::ServerToken });
+        let r = resolve(
+            &c,
+            &CredentialInputs {
+                profile_flag: Some(flag("work")),
+                url: Some(flag(
+                    "brain://brain_REPLACE_WITH_YOUR_KEY@127.0.0.1:18080/acme",
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r.source,
+            CredentialSource::ProfileFlag {
+                name: "work".into(),
+                form: ProfileForm::ServerToken
+            }
+        );
 
         let c = config_with(&[], None);
-        let err = resolve(&c, &CredentialInputs {
-            url: Some(flag("brain://brain_REPLACE_WITH_YOUR_KEY@127.0.0.1:18080/acme")),
-            server_override: Some(flag("127.0.0.1:9090")),
-            ..Default::default()
-        }).unwrap_err();
-        assert!(matches!(err, CredentialError::UrlConflict { flag: "--server" }));
+        let err = resolve(
+            &c,
+            &CredentialInputs {
+                url: Some(flag(
+                    "brain://brain_REPLACE_WITH_YOUR_KEY@127.0.0.1:18080/acme",
+                )),
+                server_override: Some(flag("127.0.0.1:9090")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CredentialError::UrlConflict { flag: "--server" }
+        ));
     }
 
     #[test]
     fn explicit_token_beats_environment_url() {
         let c = config_with(&[], None);
-        let r = resolve(&c, &CredentialInputs {
-            url: Some(env("brain://brain_ENVAAAABBBBCCCCDDDDEEEE@127.0.0.1:18080")),
-            token: Some(flag("explicit-token")),
-            ..Default::default()
-        }).unwrap();
+        let r = resolve(
+            &c,
+            &CredentialInputs {
+                url: Some(env("brain://brain_ENVAAAABBBBCCCCDDDDEEEE@127.0.0.1:18080")),
+                token: Some(flag("explicit-token")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(r.token, "explicit-token");
         assert_eq!(r.source, CredentialSource::Token);
     }
@@ -451,11 +528,17 @@ mod tests {
     #[test]
     fn explicit_url_beats_environment_token() {
         let c = config_with(&[], None);
-        let r = resolve(&c, &CredentialInputs {
-            url: Some(flag("brain://brain_FLAGAAAABBBBCCCCDDDDEEE@127.0.0.1:18080")),
-            token: Some(env("environment-token")),
-            ..Default::default()
-        }).unwrap();
+        let r = resolve(
+            &c,
+            &CredentialInputs {
+                url: Some(flag(
+                    "brain://brain_FLAGAAAABBBBCCCCDDDDEEE@127.0.0.1:18080",
+                )),
+                token: Some(env("environment-token")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(r.source, CredentialSource::Url);
         assert_eq!(r.token, "brain_FLAGAAAABBBBCCCCDDDDEEE");
     }
@@ -464,16 +547,28 @@ mod tests {
     fn url_profile_resolves_end_to_end_and_retains_form() {
         let t = TempDir::new().unwrap();
         let mut c = Config::load_or_default_at(&path_in(t.path())).unwrap();
-        c.set_url_profile("cloud", "brain://brain_PROFILEAAAABBBBCCCCDDD@127.0.0.1:18080/acme").unwrap();
-        let r = resolve(&c, &CredentialInputs {
-            profile_flag: Some(flag("cloud")),
-            ..Default::default()
-        }).unwrap();
+        c.set_url_profile(
+            "cloud",
+            "brain://brain_PROFILEAAAABBBBCCCCDDD@127.0.0.1:18080/acme",
+        )
+        .unwrap();
+        let r = resolve(
+            &c,
+            &CredentialInputs {
+                profile_flag: Some(flag("cloud")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(r.server, "127.0.0.1:18080");
         assert_eq!(r.token, "brain_PROFILEAAAABBBBCCCCDDD");
-        assert_eq!(r.source, CredentialSource::ProfileFlag {
-            name: "cloud".into(), form: ProfileForm::Url,
-        });
+        assert_eq!(
+            r.source,
+            CredentialSource::ProfileFlag {
+                name: "cloud".into(),
+                form: ProfileForm::Url,
+            }
+        );
         assert_eq!(r.namespace.as_deref(), Some("acme"));
     }
 }
