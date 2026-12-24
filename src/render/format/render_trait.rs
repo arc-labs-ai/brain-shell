@@ -59,10 +59,11 @@ pub trait Render {
         }
     }
 
-    /// Default YAML rendering — emit the JSON view as YAML.
+    /// Default YAML rendering — emit the JSON view as YAML. Every JSON
+    /// number becomes a plain YAML number with its exact value.
     fn render_yaml(&self, ctx: &RenderCtx, w: &mut dyn Write) -> io::Result<()> {
         let value = self.render_json(ctx);
-        serde_yaml::to_writer(w, &value).map_err(io::Error::other)
+        serde_yaml::to_writer(w, &YamlView(&value)).map_err(io::Error::other)
     }
 
     /// Default JSONPath rendering: parse the expression with
@@ -83,6 +84,57 @@ pub trait Render {
             }
         }
         Ok(())
+    }
+}
+
+/// A JSON value serialized for YAML. Integers keep their exact value up to
+/// the 128-bit range (Brain IDs are `u128`); other numbers render as `f64`.
+struct YamlView<'a>(&'a serde_json::Value);
+
+impl serde::Serialize for YamlView<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        use serde_json::Value;
+        match self.0 {
+            Value::Null => s.serialize_unit(),
+            Value::Bool(b) => s.serialize_bool(*b),
+            Value::Number(n) => serialize_number(n, s),
+            Value::String(text) => s.serialize_str(text),
+            Value::Array(items) => {
+                let mut seq = s.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&YamlView(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(fields) => {
+                let mut map = s.serialize_map(Some(fields.len()))?;
+                for (key, item) in fields {
+                    map.serialize_entry(key, &YamlView(item))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+fn serialize_number<S: serde::Serializer>(n: &serde_json::Number, s: S) -> Result<S::Ok, S::Error> {
+    if let Some(v) = n.as_u64() {
+        return s.serialize_u64(v);
+    }
+    if let Some(v) = n.as_i64() {
+        return s.serialize_i64(v);
+    }
+    let text = n.to_string();
+    if let Ok(v) = text.parse::<u128>() {
+        return s.serialize_u128(v);
+    }
+    if let Ok(v) = text.parse::<i128>() {
+        return s.serialize_i128(v);
+    }
+    match n.as_f64() {
+        Some(v) => s.serialize_f64(v),
+        None => s.serialize_str(&text),
     }
 }
 
@@ -217,6 +269,17 @@ mod tests {
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("name: alice"), "yaml missing name: {out}");
         assert!(out.contains("age: 30"), "yaml missing age: {out}");
+    }
+
+    #[test]
+    fn yaml_keeps_exact_value_of_integers_beyond_u64() {
+        let id = u128::MAX;
+        let value: serde_json::Value = serde_json::from_str(&format!("{{\"id\": {id}}}")).unwrap();
+        let spy = Spy::new(value);
+        let mut buf = Vec::new();
+        dispatch(&spy, &ctx(OutputFormat::Yaml, true), &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(out, format!("id: {id}\n"));
     }
 
     #[test]
