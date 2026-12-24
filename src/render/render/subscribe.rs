@@ -372,9 +372,6 @@ mod tests {
             lsn: 42,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             journal: None,
         }
     }

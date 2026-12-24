@@ -195,9 +195,6 @@ fn lifecycle_event(position: u64, write_lsn: u64, state: LifecycleState) -> Subs
         lsn: write_lsn,
         graph_payload: None,
         edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
         journal: Some(Box::new(SubscriptionJournalEvent::Lifecycle(
             LifecycleEvent {
                 cursor: SubscriptionCursor {
