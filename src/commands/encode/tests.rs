@@ -1,7 +1,7 @@
 use super::*;
 use brain_db_sdk::wire::types::{
     EdgeEventPayload, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleStage,
-    LifecycleState, MemoryKindWire, SubscriptionCursor, SubscriptionJournalEvent,
+    LifecycleState, LiveLaggedEvent, MemoryKindWire, SubscriptionCursor, SubscriptionJournalEvent,
 };
 
 const WRITE_LSN: u64 = 11;
@@ -115,6 +115,24 @@ fn a_journal_gap_before_the_terminal_event_is_reported() {
             last_missed: 9,
         })
     );
+}
+
+#[test]
+fn a_live_feed_loss_notice_neither_ends_the_wait_nor_reports_a_journal_gap() {
+    let mut watch = SettlementWatch::new(WRITE_LSN);
+    watch.observe(&SubscriptionEvent {
+        memory_id: None,
+        journal: Some(Box::new(SubscriptionJournalEvent::LiveLagged(
+            LiveLaggedEvent {
+                cursor: cursor(9),
+                missed: 3,
+            },
+        ))),
+        ..base_event(EventType::Lagged, 7)
+    });
+    assert_eq!(watch.outcome(), None);
+    watch.observe(&lifecycle(WRITE_LSN, LifecycleState::Settled));
+    assert_eq!(watch.outcome(), Some(SettlementOutcome::Settled));
 }
 
 #[test]

@@ -119,6 +119,15 @@ fn push_event_row(table: &mut comfy_table::Table, ctx: &RenderCtx, e: &Subscript
                     event.last_missed,
                 ),
             ),
+            SubscriptionJournalEvent::LiveLagged(event) => (
+                String::new(),
+                "LiveLagged",
+                format!(
+                    "cursor {} · missed live events {}",
+                    cursor_text(event.cursor),
+                    event.missed,
+                ),
+            ),
             SubscriptionJournalEvent::Superseded(event) => (
                 String::new(),
                 "Superseded",
@@ -187,6 +196,11 @@ fn event_to_json(e: &SubscriptionEvent) -> Value {
                 "cursor": cursor_json(event.cursor),
                 "first_missed": event.first_missed,
                 "last_missed": event.last_missed,
+            }),
+            SubscriptionJournalEvent::LiveLagged(event) => json!({
+                "event_type": "LiveLagged",
+                "cursor": cursor_json(event.cursor),
+                "missed": event.missed,
             }),
             SubscriptionJournalEvent::Superseded(event) => json!({
                 "event_type": "Superseded",
@@ -347,7 +361,7 @@ mod tests {
     use crate::render::theme::Theme;
     use crate::render::TermPolicy;
     use brain_db_sdk::wire::types::{
-        EventType, LaggedEvent, LifecycleEvent, MemoryKindWire, WireMemoryId,
+        EventType, LaggedEvent, LifecycleEvent, LiveLaggedEvent, MemoryKindWire, WireMemoryId,
     };
 
     const MEMORY: WireMemoryId = 1;
@@ -385,6 +399,44 @@ mod tests {
         assert!(s.contains("42"));
         assert!(s.contains("Encoded"));
         assert!(s.contains("hello"));
+    }
+
+    #[test]
+    fn a_live_feed_loss_notice_renders_its_cursor_and_missed_count() {
+        let notice = SubscriptionEventRendered(SubscriptionEvent {
+            event_type: EventType::Lagged,
+            memory_id: None,
+            journal: Some(Box::new(SubscriptionJournalEvent::LiveLagged(
+                LiveLaggedEvent {
+                    cursor: SubscriptionCursor {
+                        generation: [0xAB; 16],
+                        position: 9_007_199_254_740_993,
+                    },
+                    missed: 7,
+                },
+            ))),
+            ..event("")
+        });
+        assert_eq!(
+            notice.render_json(&ctx()),
+            json!({
+                "event_type": "LiveLagged",
+                "cursor": {
+                    "generation": "abababab-abab-abab-abab-abababababab",
+                    "position": 9_007_199_254_740_993_u64,
+                },
+                "missed": 7,
+            })
+        );
+        let mut ctx = ctx();
+        ctx.policy.width = 200;
+        let mut buf = Vec::new();
+        notice.render_table(&ctx, &mut buf).expect("render");
+        let table = String::from_utf8(buf).expect("utf8");
+        assert!(table.contains("LiveLagged"));
+        assert!(table.contains(
+            "cursor abababab-abab-abab-abab-abababababab:9007199254740993 · missed live events 7"
+        ));
     }
 
     #[test]

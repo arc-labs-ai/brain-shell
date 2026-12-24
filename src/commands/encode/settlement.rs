@@ -32,8 +32,10 @@ impl SettlementWatch {
         self.outcome
     }
 
-    /// Feed one subscription event. Events of other writes and business
-    /// events are ignored; the first terminal outcome is kept.
+    /// Feed one subscription event. Events of other writes, business events
+    /// and `live_lagged` notices are ignored: a `live_lagged` notice reports
+    /// lost live business events, and the journal that carries this write's
+    /// lifecycle lost nothing. The first terminal outcome is kept.
     pub fn observe(&mut self, event: &SubscriptionEvent) {
         if self.outcome.is_some() {
             return;
@@ -54,7 +56,14 @@ impl SettlementWatch {
                 first_missed: lagged.first_missed,
                 last_missed: lagged.last_missed,
             }),
-            _ => None,
+            Some(
+                SubscriptionJournalEvent::Lifecycle(_)
+                | SubscriptionJournalEvent::LiveLagged(_)
+                | SubscriptionJournalEvent::Superseded(_)
+                | SubscriptionJournalEvent::Forgotten(_)
+                | SubscriptionJournalEvent::Restored(_),
+            )
+            | None => None,
         };
     }
 }
