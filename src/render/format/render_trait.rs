@@ -63,6 +63,11 @@ pub trait Render {
     /// number becomes a plain YAML number with its exact value.
     fn render_yaml(&self, ctx: &RenderCtx, w: &mut dyn Write) -> io::Result<()> {
         let value = self.render_json(ctx);
+        if requires_flow_style(&value) {
+            // JSON flow syntax is YAML 1.2 and preserves every numeric token.
+            serde_json::to_writer(&mut *w, &value).map_err(io::Error::other)?;
+            return writeln!(w);
+        }
         serde_yaml::to_writer(w, &YamlView(&value)).map_err(io::Error::other)
     }
 
@@ -87,8 +92,36 @@ pub trait Render {
     }
 }
 
-/// A JSON value serialized for YAML. Integers keep their exact value up to
-/// the 128-bit range (Brain IDs are `u128`); other numbers render as `f64`.
+fn requires_flow_style(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Number(number) => YamlNumber::from_json(number).is_none(),
+        Value::Array(items) => items.iter().any(requires_flow_style),
+        Value::Object(entries) => entries.values().any(requires_flow_style),
+        _ => false,
+    }
+}
+
+enum YamlNumber {
+    Unsigned(u128),
+    Signed(i128),
+    Float(f64),
+}
+
+impl YamlNumber {
+    fn from_json(number: &serde_json::Number) -> Option<Self> {
+        if let Some(value) = number.as_u128() {
+            return Some(Self::Unsigned(value));
+        }
+        if let Some(value) = number.as_i128() {
+            return Some(Self::Signed(value));
+        }
+        let value = number.as_f64()?;
+        (serde_json::Number::from_f64(value).as_ref() == Some(number)).then_some(Self::Float(value))
+    }
+}
+
+/// A JSON value whose numbers can be emitted exactly in YAML block style.
 struct YamlView<'a>(&'a serde_json::Value);
 
 impl serde::Serialize for YamlView<'_> {
@@ -98,7 +131,12 @@ impl serde::Serialize for YamlView<'_> {
         match self.0 {
             Value::Null => s.serialize_unit(),
             Value::Bool(b) => s.serialize_bool(*b),
-            Value::Number(n) => serialize_number(n, s),
+            Value::Number(number) => match YamlNumber::from_json(number) {
+                Some(YamlNumber::Unsigned(value)) => s.serialize_u128(value),
+                Some(YamlNumber::Signed(value)) => s.serialize_i128(value),
+                Some(YamlNumber::Float(value)) => s.serialize_f64(value),
+                None => Err(serde::ser::Error::custom("number requires YAML flow style")),
+            },
             Value::String(text) => s.serialize_str(text),
             Value::Array(items) => {
                 let mut seq = s.serialize_seq(Some(items.len()))?;
@@ -115,26 +153,6 @@ impl serde::Serialize for YamlView<'_> {
                 map.end()
             }
         }
-    }
-}
-
-fn serialize_number<S: serde::Serializer>(n: &serde_json::Number, s: S) -> Result<S::Ok, S::Error> {
-    if let Some(v) = n.as_u64() {
-        return s.serialize_u64(v);
-    }
-    if let Some(v) = n.as_i64() {
-        return s.serialize_i64(v);
-    }
-    let text = n.to_string();
-    if let Ok(v) = text.parse::<u128>() {
-        return s.serialize_u128(v);
-    }
-    if let Ok(v) = text.parse::<i128>() {
-        return s.serialize_i128(v);
-    }
-    match n.as_f64() {
-        Some(v) => s.serialize_f64(v),
-        None => s.serialize_str(&text),
     }
 }
 
@@ -167,6 +185,7 @@ pub fn dispatch(item: &dyn Render, ctx: &RenderCtx, w: &mut dyn Write) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    mod yaml_number_contract;
     use std::cell::RefCell;
 
     use serde_json::json;
