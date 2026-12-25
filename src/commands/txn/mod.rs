@@ -38,7 +38,10 @@ pub async fn run(
             let bytes = resolve_txn_id(id.as_deref(), session)?;
             let result = client
                 .txn_commit(
-                    &TxnCommitRequest { txn_id: bytes },
+                    &TxnCommitRequest {
+                        txn_id: bytes,
+                        act_as: None,
+                    },
                     &CallOptions::for_retry(),
                 )
                 .await;
@@ -50,7 +53,10 @@ pub async fn run(
             let bytes = resolve_txn_id(id.as_deref(), session)?;
             let result = client
                 .txn_abort(
-                    &TxnAbortRequest { txn_id: bytes },
+                    &TxnAbortRequest {
+                        txn_id: bytes,
+                        act_as: None,
+                    },
                     &CallOptions::for_retry(),
                 )
                 .await;
