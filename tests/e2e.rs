@@ -7,6 +7,9 @@
 //! against a real socket. Full verb round-trips are already proven by the SDK's
 //! own `verbs.rs`; here we care about what happens when the socket misbehaves.
 
+#[path = "e2e/transaction_selectors.rs"]
+mod transaction_selectors;
+
 use std::time::Duration;
 
 use brain_db_sdk::error::BrainError;
